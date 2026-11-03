@@ -1,0 +1,25 @@
+# Dependencies and generated output
+.venv/
+venv/
+.deps/
+.cache/
+__pycache__/
+*.py[cod]
+test-output/
+analysis/
+results/
+recovered/
+experiments/
+evidence/
+symbols/
+*.lime
+*.lime.partial
+*.dmp
+*.E01
+manifest.json
+ranges.jsonl
+save-report.json
+*.zip
+*.pem
+*.key
+.env
