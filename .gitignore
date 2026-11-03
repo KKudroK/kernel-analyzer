@@ -15,6 +15,9 @@ downloads/
 eggs/
 .eggs/
 lib/
+!tools/lib/
+!tools/lib/process_relations/
+!tools/lib/process_relations/*.py
 lib64/
 parts/
 sdist/
