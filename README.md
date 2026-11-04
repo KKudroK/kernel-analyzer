@@ -16,6 +16,41 @@ Python 3.12 이상과 표준 라이브러리를 사용합니다. 외부 패키�
 
 분석 대상은 Linux x86-64입니다. 네트워크 증거와 전역 파일 복구의 공통 해석기는 4단계 페이지 표와 4KiB·2MiB·1GiB 매핑을 지원하며, 수집 기록의 커널 심볼 주소·배너·직접 매핑 기준을 대조합니다. 필요한 구조나 수집 페이지가 없으면 실패 또는 부분 분석으로 기록합니다. 모든 커널 빌드의 지원을 보장하지 않습니다.
 
+### 시스템 콜 번호와 인자
+
+Linux 공식 `syscall_64.tbl`의 native x86-64 전체 386개 번호·이름을 별도 `kernel_analyzer/relations/syscall_x86_64.json`에서 읽습니다. Linux 소스 기준과 SHA256도 이 파일에 있습니다. 분석할 때 인터넷에 접속하거나 외부 패키지를 설치하지 않습니다. 번호가 빠진 구간을 임의로 채우지 않으며, 번호표에 있다는 이유로 수집한 커널에서도 해당 기능이 켜져 있다고 판단하지 않습니다. x32·i386·ARM의 번호를 x86-64 이름으로 해석하지 않습니다.
+
+저장된 번호와 실제 커널 호출 경로가 맞을 때 `syscall`, `syscall_name`, `syscall_raw_arguments`를 제공합니다. 마지막 값은 `di, si, dx, r10, r8, r9` 순서의 원래 값 6개입니다. 실제 인자 개수·이름·자료형·값·용도는 `syscall_details.arguments`에서 확인합니다. 별도 해석 옵션을 켤 필요는 없습니다. 기존 `syscall_arguments`의 이름과 조회 경로도 유지합니다.
+
+Linux의 실제 인자 선언에서 `syscall_arguments_x86_64.json`을 생성했습니다. 번호표 386개 중 참조 소스에 구현이 있는 369개는 모든 고정 인자의 자료형을 갖습니다. 나머지 17개는 번호가 남아 있지만 참조 소스에 해당 구현이 없는 항목입니다. 정수의 16·32·64비트 크기와 음수 여부를 적용하며, 주소·길이·개수·FD·PID를 구분합니다.
+
+예를 들어 `write(7, 0x400100, 5)`에서는 `7`을 열린 파일 번호로, `0x400100`을 보낼 내용의 주소로, `5`를 요청한 바이트 수로 읽습니다. FD 7은 해당 스레드의 파일 목록에서 실제 `file`을 찾고 inode·소켓·파이프 참조와 연결합니다. 버퍼는 해당 프로세스의 `mm`과 VMA에 연결하고 파일 매핑이면 파일 안의 위치도 계산합니다. 이 값만으로 5바이트 전송이 끝났다고 판단하지 않습니다.
+
+| 인자 | 연결하거나 해석하는 자료 |
+|---|---|
+| FD·디렉터리 FD | 현재 파일 목록, file·inode·소켓·파이프. `sendfile`·`splice`의 두 FD도 각각 연결 |
+| PID·pidfd | 호출자의 PID 공간에서 대상 task 확인. pidfd는 실제 파일 처리 함수와 pid 객체를 확인하고 대상 task에 연결 |
+| 주소·길이 | 요청한 메모리 범위와 mm·VMA·파일 매핑 위치. 다른 프로세스의 주소는 그 프로세스의 mm에 연결 |
+| 배열 안의 FD·주소 | iovec, pollfd, select 목록, msghdr, 송신 SCM_RIGHTS, AIO 요청, io_uring 파일 등록 |
+| SysV IPC ID·키 ID | 호출자의 IPC 공간에 있는 실제 객체, key 객체와 자격 자료의 키 참조 |
+| 명령에 따라 달라지는 인자 | fcntl·futex·BPF·prctl·ioctl 등에서 확인한 명령별 정의 적용 |
+
+익명 `mmap`의 FD, 절대 경로의 일반 `openat` 디렉터리 FD 등 사용하지 않는 값은 구분합니다. 구조체 필드 위치는 입력 ISF에서 얻고, 공유 메모리 조회의 `shmid64_ds`처럼 실제 시스템 콜이 사용하는 형식도 따로 적용합니다. 사용자 메모리는 호출당 64KiB·전체 4MiB와 항목 수 제한 안에서 읽고 읽은 위치를 남깁니다. 환경변수 목록의 값은 읽지 않습니다.
+
+**369개의 고정 인자 해석과 모든 내부 명령의 완전한 해석은 다릅니다.** 드라이버마다 다른 미등록 `ioctl`, 아직 정의하지 않은 명령, ISF에 없는 구조체와 일부 가변 길이 자료는 미해석 상태로 남깁니다. 인자 주소만 알고 크기를 모르면 길이를 만들지 않습니다. `selector.status`, `structure_status`, `errors`에서 이 범위를 확인합니다. 현재 FD 연결은 관측한 파일 목록의 값이며 호출 시작 때 커널이 확보한 파일과 같다고 보장하지 않습니다. 읽기 요청의 출력 버퍼에는 이전 내용이 남아 있을 수 있습니다.
+
+번호가 알려져도 현재 호출 경로와 맞지 않으면 `saved_syscall_number`·`saved_syscall_name`만 남깁니다. 확인한 현재 호출은 `syscall`에만 있습니다. `stat` → `sys_newstat` 같은 이름 차이도 공식 처리 함수 이름으로 대조합니다. `resolve_call()`은 `raw_arguments_ref`, `syscall_details_ref`, `argument_resource_refs`로 원시 인자·해석·자원 연결을 가리킵니다.
+
+번호를 조회하면 인자 정의도 함께 나옵니다. 아래 재생성 명령은 개발용이며 일반 분석에는 필요하지 않습니다. 파일 경로는 받은 Linux 소스와 새 출력 경로로 바꿉니다.
+
+```powershell
+python -m kernel_analyzer.relations.syscall_catalog --number 7
+python -m kernel_analyzer.relations.syscall_catalog --generate-from inputs/syscall_64.tbl --source-ref LINUX_COMMIT_OR_TAG --output outputs/syscall_x86_64.json
+python -m kernel_analyzer.relations.syscall_schema --linux-source inputs/linux --output outputs/syscall_arguments_x86_64.json
+```
+
+재생성은 새 JSON에 저장하며 기존 파일을 덮어쓰지 않습니다. 번호표와 인자 정의는 같은 Linux 소스로 맞추고 차이를 검토한 뒤 함께 갱신합니다. 두 JSON도 분석 소스 해시에 포함됩니다. 명령별 내부 자료의 해석을 늘리는 작업은 선언 목록 갱신과 별개입니다.
+
 ## 기본 사용법
 
 아래 명령은 저장소 최상위 폴더에서 실행합니다. `inputs` 경로와 PID는 자신의 입력으로 바꿉니다.
@@ -39,6 +74,12 @@ python -m kernel_analyzer network --case inputs/capture -s inputs/isf.json --pid
 
 # 전역 파일 목록과 복구 가능 구간 확인
 python -m kernel_analyzer files --case inputs/capture -s inputs/isf.json -o outputs/files_001
+
+# 커널 포인터 기반 비런타임 프로세스 내부 확인 (선택 PodDump Core 연결)
+python -m kernel_analyzer peek --case inputs/capture -s inputs/isf.json --pid 7306 --core-dir inputs/poddump -o outputs/peek_001
+
+# 코드 변경·memfd·격리·비런타임 프로세스 내부 확인 통합 실행
+python -m kernel_analyzer forensics --case inputs/capture -s inputs/isf.json --pid 7306 --core-dir inputs/poddump -o outputs/forensics_001
 ```
 
 `relations`는 수집 폴더 대신 LiME 파일을 `--file` 또는 `-f`로 직접 받을 수 있습니다. 이때도 필요한 ISF와 `--pid` 또는 PodDump 기록을 지정합니다. `network`에서 PID를 생략하면 도달 가능한 프로세스의 소켓을 조사합니다. `files`는 항상 전역 목록을 만들며 `--pid`를 받지 않습니다. 프로세스별 파일 관계는 `relations --feature files`로 확인합니다.
@@ -142,6 +183,8 @@ TCP 순서 공백이나 충돌을 숨겨 전체 통신처럼 연결하지 않습
 | `kernel_analyzer/relations/` | 프로세스 관계의 7개 기능과 분석 순서·JSON 조회 |
 | `kernel_analyzer/network/` | 소켓 큐, 텍스트 해석, TLS 인증, 응용 데이터와 출력 |
 | `kernel_analyzer/recovery/` | 매핑·파일 캐시 복구, 목록·선택 저장, 프로세스 연결과 검증 |
+| `kernel_analyzer/forensics/` | 코드 변경·익명 실행, memfd 공유, 격리·자격 상태, 커널 포인터 기반 프로세스 내부 확인 |
+| `web/` | 로컬 분석 웹 서버·화면·실행 설정 예제 |
 | `kernel_analyzer/cli.py` | 공통 실행 인자, 기능 실행과 통합 결과 |
 | `kernel_analyzer/links.py` | 같은 덤프의 inode·소켓 주소에 근거한 결과 연결 |
 
@@ -151,8 +194,13 @@ TCP 순서 공백이나 충돌을 숨겨 전체 통신처럼 연결하지 않습
 
 ```text
 kernel_analyzer/
+web/
 README.md
 .gitignore
 ```
 
-실행은 `python -m kernel_analyzer`를 기준으로 합니다. 코드와 기능별 진입점은 모두 같은 패키지 안에 있습니다. 덤프·ISF·분석 결과와 개발용 검사 코드는 배포 저장소에 포함하지 않습니다. 커널 구조와 지원 조건이 다른 입력은 별도로 검증해야 하며, 소켓·파일·메모리 관계만으로 실제 통신 완료나 공격을 확정하지 않습니다.
+분석 명령은 `python -m kernel_analyzer`를 기준으로 합니다. 분석 코드와 기능별 진입점은 같은 패키지 안에 있으며 웹 서버는 `web/`에 있습니다. 덤프·ISF·분석 결과와 개발용 검사 코드는 배포 저장소에 포함하지 않습니다. 커널 구조와 지원 조건이 다른 입력은 별도로 검증해야 하며, 소켓·파일·메모리 관계만으로 실제 통신 완료나 공격을 확정하지 않습니다.
+
+## 웹에서 결과 보기
+
+[로컬 웹 실행 방법](web/README.md)에 따라 `web/config.example.json`을 `web/config.local.json`으로 복사하고 고정 ISF와 커널 버전을 설정합니다. `python -m pip install -r web/requirements_code.txt`로 코드 해석기를 설치한 뒤 `.\web\start_web.ps1`을 실행하고 `http://127.0.0.1:8765`를 엽니다. 웹에서 수집 폴더를 지정하거나 덤프·manifest·범위 기록을 선택해 분석할 수 있습니다. 기존 결과, 파일 본문, 커널 호출, 의심 프로세스의 변경 코드와 memfd 실행 근거도 확인할 수 있습니다. 실제 덤프·ISF·로컬 설정은 포함하지 않습니다.

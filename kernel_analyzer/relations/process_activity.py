@@ -9,8 +9,10 @@ import struct
 import copy
 import time
 from kernel_analyzer.relations.analysis_contracts import SYSCALLS, IO_REQUESTS, MappingSnapshot, StageResult, ActivityInputs
+from kernel_analyzer.relations.syscall_catalog import syscall_wrapper, raw_argument_registers
+from kernel_analyzer.relations.syscall_arguments import decode as decode_full_arguments, link_arguments, attach_regions, compile_user_layouts
 from kernel_analyzer.relations.kernel_io import (AnalysisError, FieldAccess, ContentCapture, content_layout,
-                       user_physical, page_physical)
+                       user_physical, page_physical, ContentBudget)
 
 
 # ---- Current IO memory: contents at capture time, never a completion result ----
@@ -163,20 +165,20 @@ SYSCALL_ARGUMENTS = {
 SYSCALL_ARGUMENTS[311] = SYSCALL_ARGUMENTS[310]
 
 def syscall_path_matches(number, frames):
-    """Allow four IO wrappers omitted by tail calls, with an exact dispatch suffix.
+    """Allow known IO wrappers omitted by tail calls, with an exact dispatch suffix.
 
     Merely finding vfs_read/pipe_read anywhere is insufficient: these helpers
     also service other syscalls and kernel work. Keep the full user-register
     boundary requirement in thread(), and reject a conflicting visible wrapper.
     """
     names = [f['function'] for f in frames]
-    wrapper = '__x64_sys_' + SYSCALLS[number][0]
-    if wrapper in names:
-        return True
-    if any(name.startswith('__x64_sys_') for name in names):
-        return False
+    wrapper = syscall_wrapper(number)
+    wrappers = {name for name in names if name.startswith('__x64_sys_')}
+    if wrappers:
+        return wrapper is not None and wrappers == {wrapper}
     paths = {0: ('vfs_read', 'ksys_read'), 1: ('vfs_write', 'ksys_write'),
-             19: ('vfs_readv', 'do_readv'), 20: ('vfs_writev', 'do_writev')}
+             19: ('vfs_readv', 'do_readv'), 20: ('vfs_writev', 'do_writev'),
+             40: ('do_splice_direct', 'do_sendfile')}
     expected = paths.get(number)
     return expected is not None and tuple(names[-4:]) == expected + (
         'do_syscall_64', 'entry_SYSCALL_64_after_hwframe')
@@ -199,10 +201,20 @@ def syscall_arguments(number, registers):
 
 # ---- Call symbol layout ----
 
-LAYOUT_VERSION = 3
+LAYOUT_VERSION = 6
 
 FIELDS = {
-    'task_struct': 'stack thread.sp on_cpu __state state exit_state flags mm fs nameidata thread_pid start_boottime',
+    'mm_struct': 'pgd',
+    'file': 'f_inode f_op private_data',
+    'inode': 'i_private',
+    'task_struct': 'stack thread.sp on_cpu __state state exit_state flags mm files fs sighand io_context sysvsem.undo_list nameidata thread_pid start_boottime nsproxy cred',
+    'bpf_map': 'key_size value_size map_type',
+    'nsproxy': 'ipc_ns', 'ipc_namespace': 'ids', 'ipc_ids': 'ipcs_idr', 'idr': 'idr_rt.xa_head',
+    'xa_node': 'shift slots', 'kern_ipc_perm': 'id key deleted',
+    'shmid_kernel': 'shm_perm shm_file shm_segsz', 'msg_queue': 'q_perm q_cbytes q_qnum',
+    'sem_array': 'sem_perm sem_nsems', 'key': 'serial serial_node flags usage.refs.counter',
+    'cred': 'thread_keyring process_keyring session_keyring request_key_auth',
+    'rb_root': 'rb_node',
     'fs_struct': 'pwd root',
     'path': 'mnt dentry',
     'nameidata': 'name path',
@@ -230,7 +242,9 @@ FIELDS = {
     'skb_frag_t': 'netmem bv_page offset len',
 }
 
-SYMBOLS = ('init_stack', '__top_init_kernel_stack', '__start_orc_unwind_ip',
+ACTIVITY_FIELDS = FIELDS
+
+SYMBOLS = ('key_serial_tree', 'pidfs_file_operations', 'pidfd_fops', 'bpf_map_fops', 'init_stack', '__top_init_kernel_stack', '__start_orc_unwind_ip',
            '__stop_orc_unwind_ip', '__start_orc_unwind', '__stop_orc_unwind',
            '_stext', '_etext', 'eventpoll_fops', 'eventfd_fops', 'vmemmap_base')
 
@@ -266,7 +280,7 @@ class ActivityLayout:
                 if old is None or name.startswith('__x64_sys_') or (old.startswith('__') and not name.startswith('__')):
                     names[address] = name
         layout.data.update(stack_size=stack_size, regs_offset=regs_offset,
-                           text_names=sorted(names.items()))
+                           text_names=sorted(names.items()), syscall_user_layouts=compile_user_layouts(raw))
         cache.put('activity_isf', key, layout.data)
         return layout, False
 
@@ -670,6 +684,8 @@ def attach_memory_regions(processes, mappings):
     """Join the requested interval to already enumerated, current VMAs."""
     for process in processes.values():
         for thread in process.get('activity', {}).get('threads', []):
+            if thread.get('syscall_details'):
+                attach_regions(thread['syscall_details'], mappings)
             mm = thread.get('syscall_mm_address')
             if mm is None:
                 continue
@@ -753,9 +769,13 @@ _attach_memory_regions = attach_memory_regions; _attach_buffer_regions = attach_
 
 
 class Activity:
-    def __init__(self, inputs: ActivityInputs, layout, max_nodes=4096, payload_bytes=160):
+    def __init__(self, inputs: ActivityInputs, layout, max_nodes=4096, payload_bytes=160,
+                 read_user_arguments=True):
         self.inputs, self.l, self.r = inputs, layout, inputs.r
         self.max_nodes, self.payload_bytes = max_nodes, payload_bytes
+        self.read_user_arguments = read_user_arguments
+        self.argument_budget = ContentBudget(65536, 4 * 1024 * 1024, min(max_nodes, 1024))
+        self.referenced_files = {}
         self.pid_targets, self.pid_target_errors, self.seconds = None, [], 0.0
         self.stats = {'processes': 0, 'threads': 0, 'syscalls_verified': 0,
                       'unique_epolls': 0, 'unique_pipes': 0, 'unique_tcp_sockets': 0}
@@ -921,16 +941,34 @@ class Activity:
                 return out
             out['saved_registers'] = values
             number = values['orig_ax']
+            out['saved_syscall_number'] = number
+            if 0x40000000 <= number < 0x80000000:
+                out['syscall_abi'] = 'x32'
+                out['syscall_status'] = 'unsupported_abi'
+                return out
+            if values.get('cs') != 0x33:
+                out['syscall_status'] = 'unsupported_abi'
+                return out
+            out['syscall_abi'] = 'x86_64'
             if number not in SYSCALLS:
-                out['syscall_status'] = 'unsupported_or_not_a_syscall'
-                out['saved_syscall_number'] = number
+                out['syscall_status'] = 'unknown_number_or_not_a_syscall'
                 return out
             name, kind = SYSCALLS[number]
+            out['saved_syscall_name'] = name
             if not syscall_path_matches(number, out['kernel_frames']):
                 out['syscall_status'] = 'saved_number_and_stack_disagree'
                 return out
             out['syscall'] = {'name': name, 'number': number}
             out['syscall_status'], out['wait_kind'] = 'verified_saved_context', kind
+            out['syscall_raw_arguments'] = raw_argument_registers(values)
+            details = decode_full_arguments(number, values)
+            out['syscall_details'] = details
+            out['syscall_arguments'] = {a['name']: a['value'] for a in details['arguments'] if not a.get('ignored')}
+            out['syscall_argument_status'] = 'decoded_fixed_arguments'
+            out['syscall_mm_address'] = out.get('mm_address')
+            link_arguments(self, task, tid, details)
+            if details['errors']:
+                out['status'] = 'partial'
             self.stats['syscalls_verified'] += 1
             if kind in ('fd', 'epoll'):
                 out['wait_target'] = self.fd_target(task, values['di'] & 0xffffffff)
@@ -951,6 +989,7 @@ class Activity:
             if number in SYSCALL_ARGUMENTS:
                 arguments = syscall_arguments(number, values)
                 out['syscall_arguments'] = arguments
+                out['syscall_argument_status'] = 'decoded'
                 if 'buffer_address' in arguments:
                     out['buffer_memory_regions'] = None
                 mm = self.val(task, 'task_struct', 'mm')

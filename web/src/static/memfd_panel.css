@@ -1,0 +1,19 @@
+.memfd-file { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:10px 14px; border:1px solid #d2dfe8; background:#f5f8fa; margin:0 0 14px; font-size:13px; color:#7b91a0; }
+.memfd-file strong { font-size:16px; color:#4a6b83; font-weight:500; }
+.memfd-execution-level { margin-left:auto; color:#9c7a40; font-size:12px; }
+.memfd-execution-level.observed { color:#ac5750; }
+.memfd-function-title { display:flex; align-items:center; justify-content:space-between; gap:20px; }
+.memfd-function-title h3 { font:500 20px var(--mono); margin:0; color:#42657e; }.memfd-function-title>span { color:#8197a6; font:13px var(--mono); }
+.memfd-location { margin:10px 0; color:#4d728c; font-size:15px; }.memfd-location span { color:#91a4b1; }
+.memfd-metadata { margin-bottom:15px; }
+.memfd-proof-banner { border-left:3px solid #bb6d67; padding:6px 12px; background:#fcf1ee; color:#92706c; font-size:13px; line-height:1.8; margin:10px 0; }
+.memfd-proof-banner code { font:13px var(--mono); color:#a0534e; }
+.memfd-code-tabs { display:flex; gap:24px; border-bottom:1px solid #cbdbe5; padding:0 2px; margin-top:10px; }
+.memfd-code-tabs button { background:none; border:0; border-bottom:2px solid transparent; padding:8px 0; color:#7691a4; font-size:14px; }.memfd-code-tabs button.active { color:#3e7555; border-bottom-color:#649577; }
+.memfd-code-content { margin-top:15px; }.memfd-code-content .attack-table th { padding:10px 12px; }.memfd-code-content .attack-table td { padding:8px 12px; font-size:14px; }
+.memfd-code-content .attack-table td:first-child { width:85px; }.memfd-code-content .attack-table td:last-child { color:#7a91a2; font-size:13px; }
+.memfd-instruction { white-space:pre; }.memfd-instruction strong { font-weight:500; color:#3e799a; }
+.memfd-code-content tr.memfd-resume td { background:#edf5f0; }.memfd-code-content tr.memfd-resume small { color:#508568; }.memfd-code-content tr.memfd-syscall td { background:#fdf0ec; }
+.memfd-byte-code { background:#f3f7fa; border:1px solid #d8e3eb; padding:16px; overflow:auto; color:#50758e; font:15px/2 var(--mono); }
+.memfd-byte-code>div { display:flex; gap:30px; white-space:nowrap; }.memfd-byte-code span { color:#8a9eac; font-size:13px; }
+.memfd-proof-empty { padding:20px 2px; color:#7b90a0; font-size:15px; line-height:1.9; }

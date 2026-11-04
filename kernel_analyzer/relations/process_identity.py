@@ -485,24 +485,35 @@ def load_manifests(paths):
     for path in sorted(set(expanded)):
         raw = path.read_bytes()
         data = json.loads(raw)
-        if data.get('tool', '').lower() != 'poddump':
+        is_poddump = (
+            data.get('tool', '').lower() == 'poddump'
+            or str(data.get('format', '')).startswith('PodDump')
+        )
+        if not is_poddump:
             if len(expanded) == 1:
                 raise AnalysisError(f'Not a PodDump manifest: {path}')
             continue
-        if data.get('schema', data.get('schema_version')) != 2 or not isinstance(data.get('processes'), list):
+        processes = data.get('processes') if isinstance(data.get('processes'), list) else data.get('dumps')
+        if not isinstance(processes, list):
             raise AnalysisError(f'Unsupported PodDump schema: {path}')
         source = {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
                   'node': data.get('node'), 'boot_id': data.get('boot_id'),
                   'pod_uid': data.get('pod_uid'), 'begin_ns': data.get('begin_ns'),
                   'end_ns': data.get('end_ns'), 'version': data.get('version')}
         sources.append(source)
-        for process in data['processes']:
-            item = process.get('identity', {})
-            pid = item.get('pid')
+        for process in processes:
+            item = process.get('identity') if isinstance(process.get('identity'), dict) else process
+            pid = item.get('pid', item.get('host_pid'))
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
                 raise AnalysisError(f'Invalid host PID in {path}')
-            targets[pid].append({'manifest': str(path), 'identity': item,
-                                 'status': process.get('status'), 'file': process.get('file'),
+            norm_identity = {
+                **item,
+                'pid': pid,
+                'starttime': item.get('starttime', item.get('starttime_ticks')),
+            }
+            targets[pid].append({'manifest': str(path), 'identity': norm_identity,
+                                 'status': process.get('status', 'ok'),
+                                 'file': process.get('file', process.get('core_file')),
                                  'node': source['node'], 'boot_id': source['boot_id'],
                                  'pod_uid': source['pod_uid'],
                                  'thread_identities': process.get('details', {}).get('thread_identities', [])})

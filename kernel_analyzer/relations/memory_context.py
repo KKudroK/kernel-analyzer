@@ -215,10 +215,122 @@ def walk_vmas(reader, layout, read_value, report_error, max_nodes, mm, meta):
 # ---- Memory symbol layout ----
 
 FIELDS = {
-    'task_struct': 'mm', 'mm_struct': 'mm_mt.ma_root pgd map_count',
+    'task_struct': 'mm', 'mm_struct': 'mm_mt mm_mt.ma_root pgd map_count',
     'vm_area_struct': 'vm_mm vm_start vm_end vm_flags vm_file vm_pgoff',
     'maple_node': 'parent slot mr64.slot mr64.pivot mr64.meta.end ma64.slot ma64.pivot ma64.meta.end',
 }
+
+MEMORY_FIELDS = FIELDS
+
+
+class MapleTree:
+    """Compatibility wrapper around Maple tree VMA traversal."""
+
+    def __init__(self, reader, layout):
+        self.r = reader
+        self.l = layout
+
+    def walk(self, mt_addr: int, limit: int = 65536):
+        root_off = self.l.off('mm_struct', 'mm_mt.ma_root') - self.l.off('mm_struct', 'mm_mt')
+        root = self.r.uint(mt_addr + root_off, 8)
+        todo = [(root, 0, bool(root & 2), 0, (1 << 64) - 1)]
+        seen = set()
+        items = []
+        while todo:
+            entry, depth, is_node, node_min, node_max = todo.pop()
+            if not entry:
+                continue
+            if entry in seen or depth > 31 or len(seen) >= limit:
+                raise AnalysisError('Maple tree cycle/depth/node limit')
+            seen.add(entry)
+            if not is_node:
+                if entry < PAGE:
+                    raise AnalysisError('Reserved Maple tree value in VMA slot')
+                items.append((node_min, node_max, entry))
+                continue
+            node, kind = entry & ~255, (entry >> 3) & 15
+            if self.r.value(node, 'maple_node', 'parent') & ~255 == node:
+                raise AnalysisError('Retired Maple node')
+            if kind == 0:
+                member = 'slot'
+                count = self.l.field('maple_node', member)['size'] // 8
+            elif kind in (1, 2):
+                member = 'mr64.slot'
+                maximum = self.l.field('maple_node', member)['size'] // 8
+                last_pivot = node + self.l.off('maple_node', 'mr64.pivot') + (maximum - 2) * 8
+                last = self.r.uint(last_pivot)
+                count = maple_range_slot_count(
+                    maximum,
+                    last,
+                    node_max,
+                    self.r.value(node, 'maple_node', 'mr64.meta.end') if not last else 0,
+                )
+                if not 0 < count <= maximum:
+                    raise AnalysisError('Maple range slot count invalid')
+            elif kind == 3:
+                member = 'ma64.slot'
+                count = self.r.value(node, 'maple_node', 'ma64.meta.end') + 1
+                if not 0 < count <= self.l.field('maple_node', member)['size'] // 8:
+                    raise AnalysisError('Maple allocation slot count invalid')
+            else:
+                raise AnalysisError('Unsupported Maple node type')
+            data = self.r.read(node + self.l.off('maple_node', member), count * 8)
+            pivots = (
+                struct.unpack(
+                    '<' + 'Q' * (count - 1),
+                    self.r.read(
+                        node + self.l.off('maple_node', 'ma64.pivot' if kind == 3 else 'mr64.pivot'),
+                        (count - 1) * 8,
+                    ),
+                )
+                if kind
+                else ()
+            )
+            lower = node_min
+            for i, (value,) in enumerate(struct.iter_unpack('<Q', data)):
+                upper = pivots[i] if i < len(pivots) else node_max
+                if upper < lower or upper > node_max:
+                    raise AnalysisError('Invalid Maple pivot interval')
+                if value:
+                    todo.append((value, depth + 1, kind >= 2, lower, upper))
+                lower = upper + 1
+        items.sort(key=lambda item: item[0])
+        yield from items
+
+
+def walk_user_pages(reader, pgd_phys: int, start_va: int, length: int):
+    """Yield page translation runs for [start_va, start_va + length)."""
+    shifts = (48, 39, 30, 21, 12) if getattr(reader.base, 'la57', False) else (39, 30, 21, 12)
+    remaining = max(0, int(length))
+    curr_va = int(start_va)
+    while remaining > 0:
+        page_off = curr_va & (PAGE - 1)
+        chunk = min(remaining, PAGE - page_off)
+        table_phys = pgd_phys
+        writable = True
+        phys_addr = None
+        for shift in shifts:
+            idx = (curr_va >> shift) & 0x1FF
+            raw = reader.memory.read(table_phys + idx * 8, 8)
+            entry = struct.unpack('<Q', raw)[0]
+            if not (entry & 1):
+                phys_addr = None
+                break
+            if not (entry & 4):
+                raise AnalysisError(f'Non-user page table entry at shift {shift} for {hex(curr_va)}')
+            writable = writable and bool(entry & 2)
+            if shift == 12 or (shift in (30, 21) and (entry & 0x80)):
+                page_mask = (1 << shift) - 1
+                phys_base = entry & PFN_MASK & ~page_mask
+                phys_addr = phys_base | (curr_va & page_mask)
+                break
+            table_phys = entry & PFN_MASK
+        if phys_addr is None:
+            yield ('unmapped', curr_va, None, chunk, False)
+        else:
+            yield ('page', curr_va, phys_addr, chunk, writable)
+        curr_va += chunk
+        remaining -= chunk
 
 SYMBOLS = ('empty_zero_page', 'huge_zero_pfn', 'sme_me_mask')
 

@@ -1,0 +1,9 @@
+{
+  "symbols": "../inputs/isf.json",
+  "kernel_release": "6.18.56-125.164.amzn2023.x86_64",
+  "storage_root": "../outputs/web",
+  "sample_case": null,
+  "baseline_result": null,
+  "sample_pids": [],
+  "port": 8765
+}

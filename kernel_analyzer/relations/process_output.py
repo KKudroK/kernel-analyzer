@@ -366,6 +366,8 @@ def build_indexes(data):
             ref = base + '/threads/' + str(i)
             add(indexes['threads_by_tid'], thread.get('tid'), ref)
             add(indexes['threads_by_current_file'], thread.get('current_fd', {}).get('file_address'), ref)
+            for link in thread.get('syscall_details', {}).get('fd_links', []):
+                add(indexes['threads_by_current_file'], link.get('file_address'), ref)
             add(indexes['threads_by_mm'], thread.get('mm_address'), ref)
             if thread.get('pid_namespace_inum') is not None and thread.get('namespace_tid') is not None:
                 add(indexes['threads_by_namespace_tid'].setdefault(str(thread['pid_namespace_inum']), {}),
@@ -504,7 +506,7 @@ def resolve_call(data, host_pid, host_tid):
         if result['request'] is not None:
             result['request']['contents_status'] = ('current_memory_read' if buffer_content.get('buffer_recovered_bytes')
                                                      else 'unavailable_in_collected_memory')
-    for key in ('saved_registers', 'kernel_frames', 'saved_syscall_number'):
+    for key in ('saved_registers', 'kernel_frames', 'saved_syscall_number', 'saved_syscall_name', 'syscall_abi'):
         if key in thread:
             links[key + '_ref'] = base + '/' + key
     mm_field = 'syscall_mm_address' if verified and 'syscall_mm_address' in thread else 'mm_address'
@@ -516,6 +518,12 @@ def resolve_call(data, host_pid, host_tid):
             if mm is not None and space.get('mm_address') == mm]
     if not verified:
         return result
+    if 'syscall_raw_arguments' in thread:
+        links['raw_arguments_ref'] = base + '/syscall_raw_arguments'
+    if 'syscall_details' in thread:
+        links['syscall_details_ref'] = base + '/syscall_details'
+        links['argument_resource_refs'] = [base + '/syscall_details/fd_links/' + str(i)
+            for i, row in enumerate(thread['syscall_details'].get('fd_links', [])) if row.get('file_address')]
     if thread.get('syscall_arguments') is not None:
         links['arguments_ref'] = base + '/syscall_arguments'
     for key in ('current_directory', 'path_lookup', 'target_processes'):
@@ -617,6 +625,8 @@ def referenced_pids(data):
         value = pending.pop()
         if isinstance(value, dict):
             for key, item in value.items():
+                if key in ('syscall_arguments', 'arguments', 'structures', 'memory_reads'):
+                    continue  # User arguments/bytes are not observed host identities.
                 if key in fields and isinstance(item, int) and not isinstance(item, bool):
                     result.add(item)
                 elif key == 'children' and isinstance(item, list):
@@ -819,7 +829,7 @@ class KernelData:
     def thread(row):
         out = pick(row, ('tid', 'task_address', 'state_bits', 'on_cpu', 'saved_registers', 'kernel_frames',
             'namespace_tid', 'pid_namespace_inum', 'start_boottime_ns', 'mm_address', 'identity_errors',
-            'unwind_stop', 'saved_syscall_number'))
+            'unwind_stop', 'saved_syscall_number', 'saved_syscall_name', 'syscall_abi'))
         out['context_status'] = row.get('status', 'not_recorded')
         out['syscall_status'] = row.get('syscall_status', 'not_available')
         if 'saved_registers' in row:
@@ -828,6 +838,11 @@ class KernelData:
             out['kernel_frames'] = [pick(f, ('ip', 'sp', 'function')) for f in row['kernel_frames']]
         verified = row.get('syscall_status') == 'verified_saved_context'
         out['syscall'] = row.get('syscall', {}).get('number') if verified else None
+        if verified:
+            for key in ('syscall_raw_arguments', 'syscall_argument_status', 'syscall_details'):
+                if key in row:
+                    out[key] = row[key]
+            out['syscall_name'] = row.get('syscall', {}).get('name')
         if verified and 'syscall_mm_address' in row:
             out['syscall_mm_address'] = row['syscall_mm_address']
         target = row.get('wait_target', {}) if verified else {}
@@ -840,13 +855,7 @@ class KernelData:
         if 'user_address' in target:
             out['syscall_arguments'] = pick(target, ('user_address', 'operation'))
         if verified and 'syscall_arguments' in row:
-            out['syscall_arguments'] = pick(row['syscall_arguments'], (
-                'path_address', 'directory_fd', 'flags', 'mode', 'open_how_address', 'open_how_size',
-                'address', 'length', 'protection', 'protection_key', 'request', 'target_tid', 'data',
-                'target_pid', 'local_iov_address', 'local_iov_count', 'remote_iov_address', 'remote_iov_count',
-                'fd', 'buffer_address', 'count', 'file_offset', 'iov_address', 'iov_count',
-                'sockaddr_address', 'sockaddr_length', 'sockaddr_length_address', 'message_header_address',
-                'events_address', 'max_events', 'timeout_ms', 'timeout_address', 'signal_mask_address', 'signal_set_size'))
+            out.setdefault('syscall_arguments', {}).update(row['syscall_arguments'])
             for name in ('syscall_mm_address', 'current_directory'):
                 if name in row:
                     out[name] = row[name]
@@ -953,7 +962,8 @@ class KernelData:
                     if file.get('file_address'):
                         files[file['file_address']] = self.file(file)
         for group in (self.raw.get('file_mapping_index', {}).get('files', {}),
-                self.raw.get('execution_file_index', {}), self.raw.get('pending_file_index', {})):
+                self.raw.get('execution_file_index', {}), self.raw.get('pending_file_index', {}),
+                self.raw.get('activity_file_index', {})):
             for address, file in group.items():
                 files[address] = {**files.get(address, {}), **self.file(file)}
         mappings = [{**self.vma(v), **pick(v, ('mm_address', 'owners', 'target_file_addresses'))}

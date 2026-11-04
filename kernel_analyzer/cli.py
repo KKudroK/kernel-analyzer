@@ -18,13 +18,14 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='backslashreplace')
-    parser = argparse.ArgumentParser(description='프로세스 관계·네트워크 증거·파일 복구를 모듈별로 분석합니다.')
-    parser.add_argument('mode', choices=('relations', 'network', 'files', 'all'))
+    parser = argparse.ArgumentParser(description='프로세스 관계·네트워크 증거·파일 복구·비런타임 프로세스 메모리를 모듈별로 분석합니다.')
+    parser.add_argument('mode', choices=('relations', 'network', 'files', 'peek', 'forensics', 'all'))
     parser.add_argument('--case', type=Path, help='KernelDump schema 2 수집 폴더')
-    parser.add_argument('-f', '--file', type=Path, help='LiME 파일 (relations 모드만)')
+    parser.add_argument('-f', '--file', type=Path, help='LiME 파일 (relations/peek/forensics 모드)')
     parser.add_argument('-s', '--symbols', type=Path, required=True)
     parser.add_argument('-m', '--manifest', type=Path, nargs='+', help='PodDump 수집 기록 (relations 대상)')
-    parser.add_argument('--pid', type=int, nargs='+', help='관계·네트워크 대상의 노드 PID; 파일 복구 목록은 전역')
+    parser.add_argument('--core-dir', '--poddump', dest='core_dir', type=Path, nargs='+', help='PodDump Core 폴더 또는 manifest.json (peek/forensics 보조 메모리)')
+    parser.add_argument('--pid', type=int, nargs='+', help='관계·네트워크·심층검사 대상의 노드 PID; 파일 복구 목록은 전역')
     parser.add_argument('-o', '--output', type=Path, required=True, help='아직 없는 새 결과 폴더')
     parser.add_argument('--feature', choices=('all','identity','network','files','memory','activity','pending','execution'), default='all')
     parser.add_argument('--carve-tls', action='store_true', help='구조 참조에 더해 물리 메모리의 TLS 후보도 탐색')
@@ -33,18 +34,18 @@ def main(argv=None):
     parser.add_argument('--max-mapped-file-bytes', type=int, default=256*1024**2)
     parser.add_argument('--max-mapped-bytes', type=int, default=2*1024**3)
     args = parser.parse_args(argv)
-    if args.mode in ('relations','all') and not (args.pid or args.manifest):
-        parser.error('relations/all에는 --pid 또는 --manifest가 필요합니다.')
+    if args.mode in ('relations','all','peek','forensics') and not (args.pid or args.manifest):
+        parser.error(f'{args.mode}에는 --pid 또는 --manifest가 필요합니다.')
     if args.pid and any(p <= 0 for p in args.pid):
         parser.error('PID는 양수여야 합니다.')
     if args.max_carve_bytes <= 0:
         parser.error('--max-carve-bytes는 양수여야 합니다.')
     if min(args.max_mapped_file_bytes,args.max_mapped_bytes) <= 0:
         parser.error('매핑 읽기 한도는 양수여야 합니다.')
-    if args.mode != 'relations' and (not args.case or args.file):
+    if args.mode not in ('relations','peek','forensics') and (not args.case or args.file):
         parser.error('network/files/all에는 --case를 사용합니다.')
-    if args.mode == 'relations' and bool(args.case) == bool(args.file):
-        parser.error('relations에는 --case 또는 --file 중 하나를 지정합니다.')
+    if args.mode in ('relations','peek','forensics') and bool(args.case) == bool(args.file):
+        parser.error(f'{args.mode}에는 --case 또는 --file 중 하나를 지정합니다.')
     if args.mode != 'relations' and args.feature != 'all':
         parser.error('--feature는 relations 모드에 사용합니다.')
     if args.mode in ('network','files') and args.manifest:
@@ -106,6 +107,43 @@ def main(argv=None):
                         for pid in selected_pids or []: options += ['--pid',str(pid)]
                         code = run(options)
                         report = 'network/evidence.json'
+                    elif mode in ('peek', 'forensics'):
+                        from .forensics.process_peek import main as run_peek
+                        from .forensics.code import main as run_code
+                        from .forensics.memfd import main as run_memfd
+                        from .forensics.isolation import main as run_isolation
+                        target_pids = list(args.pid or [])
+                        if not target_pids and args.manifest:
+                            from .relations.process_identity import load_manifests
+                            _, manifest_targets = load_manifests(args.manifest)
+                            target_pids = sorted(manifest_targets.keys())
+                        core_opts = []
+                        for cdir in (args.core_dir or args.manifest or []):
+                            core_opts += ['--core-dir', str(cdir)]
+                        sub_results = {}
+                        worst = 0
+                        for pid in target_pids:
+                            pid_dir = out / mode / f'pid_{pid}'
+                            pid_dir.mkdir(parents=True, exist_ok=True)
+                            checks_to_run = (('peek', run_peek, True),) if mode == 'peek' else (
+                                ('code', run_code, True),
+                                ('memfd', run_memfd, False),
+                                ('isolation', run_isolation, False),
+                                ('peek', run_peek, True),
+                            )
+                            pid_entry = {}
+                            for cname, runner, takes_core in checks_to_run:
+                                cfile = pid_dir / f'{cname}.json'
+                                copts = ['-f', str(image), '-s', str(symbols), '-p', str(pid), '--output', str(cfile)]
+                                if takes_core:
+                                    copts += core_opts
+                                rc = runner(copts)
+                                worst = max(worst, 1 if rc == 1 else (2 if rc == 2 else 0))
+                                pid_entry[cname] = str(cfile.relative_to(out))
+                            sub_results[str(pid)] = pid_entry
+                        report = f'{mode}/summary.json'
+                        save(out / report, {'mode': mode, 'pids': target_pids, 'outputs': sub_results})
+                        code = worst
                     else:
                         from .recovery.file_selection import cli as run
                         code = run(['--case',str(args.case),'--symbols',str(symbols),'--output',str(out/'files'),

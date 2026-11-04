@@ -7,10 +7,11 @@ stage APIs and merged by the pipeline. See module_contracts.md for record fields
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Protocol, TypedDict
+from kernel_analyzer.relations.syscall_catalog import syscall_table
 
 
-# Shared Linux x86-64 syscall names and target categories.
-SYSCALLS = {
+# Resource decoders are narrower than the complete Linux number/name catalogue.
+DETAILED_SYSCALLS = {
     0: ('read', 'fd'), 1: ('write', 'fd'), 19: ('readv', 'fd'), 20: ('writev', 'fd'),
     17: ('pread64', 'fd'), 18: ('pwrite64', 'fd'),
     34: ('pause', 'signal'), 35: ('nanosleep', 'timer'), 42: ('connect', 'fd'), 43: ('accept', 'fd'),
@@ -28,6 +29,9 @@ SYSCALLS = {
     101: ('ptrace', 'process'),
     310: ('process_vm_readv', 'process'), 311: ('process_vm_writev', 'process'),
 }
+
+SYSCALLS = {number: (row['name'], DETAILED_SYSCALLS.get(number, (None, 'generic'))[1])
+            for number, row in syscall_table().items()}
 
 # ---- analysis_contracts ----
 
@@ -67,6 +71,7 @@ class ActivityInputs:
     threads: ThreadWalk
     tables: Mapping[int, Record]
     files: Mapping[int, Record]
+    decode_file: Callable[[int], Record] | None = None
 
 
 @dataclass(frozen=True)

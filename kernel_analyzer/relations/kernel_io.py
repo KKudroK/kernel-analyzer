@@ -383,6 +383,17 @@ class KernelReader:
             return address - self.direct_base
         raise MissingBytes(f'Unsupported virtual mapping {address:#x}; no page-table fallback')
 
+    def translate_kernel(self, address: int) -> int:
+        return self.physical(address)
+
+    @property
+    def la57(self) -> bool:
+        return self.direct_base < 0xFFFF000000000000
+
+    def comm(self, task_addr: int) -> str:
+        raw = self.read(task_addr + self.layout.off('task_struct', 'comm'), 16)
+        return raw.split(b'\0', 1)[0].decode('utf-8', 'replace')
+
     def read(self, address: int, size: int) -> bytes:
         return self.memory.read(self.physical(address), size)
 
@@ -391,6 +402,9 @@ class KernelReader:
 
     def u64(self, address: int) -> int:
         return self.unpack(address, U64)[0]
+
+    def u32(self, address: int) -> int:
+        return self.unpack(address, U32)[0]
 
     def i32(self, address: int) -> int:
         return self.unpack(address, I32)[0]

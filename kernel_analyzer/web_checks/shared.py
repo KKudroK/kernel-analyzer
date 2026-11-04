@@ -1,0 +1,152 @@
+"""Bounded, evidence-preserving helpers for the standalone forensic checks."""
+from __future__ import annotations
+import hashlib
+import json
+from pathlib import Path
+
+from kernel_analyzer.relations import kernel_io as kio
+from kernel_analyzer.relations.kernel_io import AnalysisError, Cache, ContentBudget, Layout, Reader, RelationLayout, SparseLime, bootstrap, file_identity
+from kernel_analyzer.relations.process_files import CONTENT_FIELDS, FileContents
+
+PATH_FIELDS={
+    'path':'mnt dentry','dentry':'d_parent d_name.len d_name.name',
+    'vfsmount':'mnt_root','mount':'mnt mnt_parent mnt_mountpoint mnt_ns',
+    'mnt_namespace':'ns.inum',
+}
+FD_FIELDS={
+    'task_struct':'comm pid tgid mm files tasks start_time',
+    'files_struct':'fdt','fdtable':'max_fds fd open_fds',
+    'file':'f_path f_inode f_mapping f_mode f_flags',
+    'inode':'i_ino i_sb i_size i_nlink','super_block':'s_magic s_dev',
+}
+SYMBOLS=('init_task','vmemmap_base','_end','init_top_pgt','init_level4_pgt','swapper_pg_dir','__pgtable_l5_enabled','pgtable_l5_enabled')
+def merge_fields(*groups):
+    result={}
+    for group in groups:
+        for typ,names in group.items():result[typ]=' '.join(dict.fromkeys((result.get(typ,'')+' '+names).split()))
+    return result
+class Issues:
+    def __init__(self):self.errors=[];self.error_count=0
+    def issue(self,stage,error,**context):
+        self.error_count+=1
+        if len(self.errors)<128:self.errors.append({'stage':stage,'error':str(error),**context})
+
+def tasks(reader,base_layout,issues):
+    head=reader.base.head;offset=base_layout.off('task_struct','tasks');node=reader.uint(head)
+    seen=set()
+    while node!=head:
+        if not node or node in seen or len(seen)>=16384:
+            issues.issue('task_list','Task list cycle, null link, or traversal limit',node=hex(node));return
+        seen.add(node);task=node-offset
+        try:
+            nxt,prev=reader.uint(node),reader.uint(node+8)
+            if reader.uint(prev)!=node or reader.uint(nxt+8)!=node:raise AnalysisError('Task list backlink mismatch')
+            pid=reader.base.i32(task+base_layout.off('task_struct','pid'))
+            if not 0<pid<1<<30:raise AnalysisError('Invalid task PID')
+            yield task,pid
+            node=nxt
+        except AnalysisError as error:
+            issues.issue('task_list',error,node=hex(node));return
+
+def find_task(reader,base_layout,pid,issues):
+    for address,found in tasks(reader,base_layout,issues):
+        if found==pid:return address
+    return None
+
+def fds(reader,layout,task,issues):
+    try:
+        files=reader.value(task,'task_struct','files')
+        if not files:return []
+        fdt=reader.value(files,'files_struct','fdt')
+        if not fdt:raise AnalysisError('Null fdtable')
+        count=reader.value(fdt,'fdtable','max_fds');array=reader.value(fdt,'fdtable','fd');bitmap=reader.value(fdt,'fdtable','open_fds')
+        if not 0<count<=1<<20 or not array or not bitmap:raise AnalysisError('Unsupported or invalid FD table bounds')
+        byte_count=((count+63)//64)*8
+        bits=b''.join(reader.read(bitmap+offset,min(65536,byte_count-offset)) for offset in range(0,byte_count,65536));result=[]
+        for word_offset in range(0,len(bits),8):
+            word=int.from_bytes(bits[word_offset:word_offset+8],'little')
+            while word:
+                bit=(word&-word).bit_length()-1;fd=(word_offset//8)*64+bit;word&=word-1
+                if fd>=count:raise AnalysisError('FD bitmap bit outside max_fds')
+                if len(result)>=16384:raise AnalysisError('Open FD traversal limit')
+                file=reader.uint(array+fd*8)
+                if not file:
+                    issues.issue('fd_slot','Open FD bit has null file pointer; slot may be reserved or changed during collection',task_address=hex(task),fd=fd)
+                    continue
+                result.append((fd,file))
+        return result
+    except AnalysisError as error:
+        issues.issue('fd_table',error,task_address=hex(task))
+        return result if 'result' in locals() else []
+
+def path_name(reader,layout,path):
+    """Resolve a captured path across mount roots, with no guessed offsets."""
+    dentry=reader.value(path,'path','dentry');mnt=reader.value(path,'path','mnt')
+    parts=[];seen=set()
+    for _ in range(128):
+        key=(mnt,dentry)
+        if not mnt or not dentry or key in seen:raise AnalysisError('Path null pointer or cycle')
+        seen.add(key)
+        root=reader.value(mnt,'vfsmount','mnt_root')
+        if dentry==root:
+            mount=mnt-layout.off('mount','mnt');parent=reader.value(mount,'mount','mnt_parent')
+            if parent==mount:return '/'+('/'.join(reversed(parts)))
+            dentry=reader.value(mount,'mount','mnt_mountpoint');mnt=parent+layout.off('mount','mnt');continue
+        parent=reader.value(dentry,'dentry','d_parent')
+        length=reader.value(dentry,'dentry','d_name.len');pointer=reader.value(dentry,'dentry','d_name.name')
+        if length==0 and parent==dentry:return None
+        if not 0<length<=4096:raise AnalysisError('Invalid dentry name length')
+        name=reader.read(pointer,length).decode('utf-8','replace').strip('/')
+        if name:parts.append(name)
+        if parent==dentry:return '/'+('/'.join(reversed(parts)))
+        dentry=parent
+    raise AnalysisError('Path traversal limit')
+
+def mount_namespace(reader,layout,mnt):
+    if not mnt:raise AnalysisError('Null vfsmount')
+    mount=mnt-layout.off('mount','mnt');ns=reader.value(mount,'mount','mnt_ns')
+    if not ns:return {'mount_address':hex(mount),'namespace_address':None,'inum':None,'status':'detached_mount'}
+    if ns>=(1<<64)-4095:return {'mount_address':hex(mount),'namespace_address':hex(ns),'inum':None,'status':'internal_mount'}
+    return {'mount_address':hex(mount),'namespace_address':hex(ns),'inum':reader.value(ns,'mnt_namespace','ns.inum'),'status':'namespace_observed'}
+
+def cache_page(reader,layout,mapping,inode,index):
+    """Read one captured file page by its real XArray/folio reference."""
+    if reader.value(mapping,'address_space','host')!=inode:raise AnalysisError('Mapping host differs from file inode')
+    source=FileContents(reader,layout,ContentBudget(4096,4096,4096))
+    for first,span,page,slot in source.entries(mapping):
+        if not first<=index<first+span:continue
+        if page is None:raise AnalysisError('File page is a nonresident XArray value')
+        if reader.value(page,'folio','mapping')!=mapping:raise AnalysisError('Folio mapping backlink mismatch')
+        base=reader.value(page,'folio','index');delta=index-base
+        nr=1
+        if span>1 or base!=first:
+            field='_nr_pages' if layout.has('folio','_nr_pages') else '_folio_nr_pages'
+            nr=reader.value(page,'folio',field)
+        if not 0<=delta<nr or nr>1<<18:raise AnalysisError('File index outside observed folio')
+        vmemmap=reader.uint(reader.symbol('vmemmap_base'));size=layout.sizes['page']
+        if page<vmemmap or (page-vmemmap)%size:raise AnalysisError('Invalid folio vmemmap address')
+        physical=((page-vmemmap)//size+delta)*4096
+        raw=reader.memory.read(physical,4096)
+        range_start,_,file_offset=reader.memory.locate(physical)
+        return raw,{'source':'resident_page_cache','physical_address':hex(physical),'folio_address':hex(page),
+                    'mapping_address':hex(mapping),'inode_address':hex(inode),'file_offset':index*4096,
+                    'xarray_slot_address':hex(slot),'dump_file_offset':file_offset+physical-range_start,'sha256':hashlib.sha256(raw).hexdigest()}
+    raise AnalysisError('No resident file page observed at requested offset')
+
+def open_capture(dump_path,isf_path,fields):
+    cache=Cache(None);base_layout,_=Layout.load(isf_path,cache)
+    raw=json.loads(Path(isf_path).read_text(encoding='utf-8'))
+    layout=RelationLayout.compile(raw,merge_fields(PATH_FIELDS,FD_FIELDS,CONTENT_FIELDS,fields),SYMBOLS)
+    memory=SparseLime(dump_path)
+    try:
+        kernel,_=bootstrap(memory,base_layout,cache,{'dump':file_identity(dump_path),'isf':file_identity(isf_path)})
+        return memory,base_layout,layout,Reader(kernel,layout)
+    except BaseException:memory.close();raise
+
+def source_metadata(dump_path,isf_path,reader,script):
+    return {'dump':file_identity(dump_path),'isf':file_identity(isf_path),'analyzer':str(Path(script).resolve()),
+            'analyzer_sha256':hashlib.sha256(Path(script).read_bytes()).hexdigest(),'kernel_slide':hex(reader.base.slide),
+            'dependency_sha256':{str(path.relative_to(Path(__file__).parent.parent)):hashlib.sha256(path.read_bytes()).hexdigest()
+                                 for path in [Path(__file__),*[Path(__file__).parent.parent/'relations'/name
+                                                               for name in ['kernel_io.py','memory_context.py','process_files.py']]]},
+            'scope':'Captured current state; no live reads, external baseline replacement, or attack attribution.'}

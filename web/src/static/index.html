@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KKudroK · Kernel Investigation</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%234a8334'/%3E%3Cpath d='m9 8 8 8-8 8M19 24h6' stroke='white' fill='none' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="preload" href="/fonts/pretendard_variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/console_app.css"><link rel="stylesheet" href="/readable_theme.css"><link rel="stylesheet" href="/attack_panel.css"><link rel="stylesheet" href="/memfd_panel.css"><script src="/ui_icons.js" defer></script><script src="/console_workspace.js" defer></script><script src="/attack_panel.js" defer></script><script src="/memfd_panel.js" defer></script><script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar"><a class="brand" href="#overview"><span class="brand-mark">›_</span>KKudroK</a><span class="product-name">Kernel Workspace</span><div class="active-case"><span class="case-dot"></span><strong id="active-case">수집본</strong><span>커널 분석</span></div><div class="top-right"><span class="connection-dot"></span>로컬<span class="divider"></span><button id="input-top">＋ 새 분석</button></div></header>
+<div class="shell">
+  <aside id="workspace-navigation" class="sidebar">
+    <div class="workspace-title">WORKSPACE</div>
+    <div class="case-picker"><span class="case-icon">▤</span><div><strong id="case-name">수집본</strong><small>Linux x86-64</small></div></div>
+    <nav aria-label="분석 탐색">
+      <div class="nav-label">조사</div>
+      <a href="#overview" data-view="overview"><span class="nav-icon">▦</span>증거 탐색</a>
+      <a href="#processes" data-view="processes"><span class="nav-icon">⌘</span>프로세스<span class="nav-count" data-count="processes"></span></a>
+      <div class="nav-label">실행 문맥</div>
+      <a href="#resources" data-view="resources"><span class="nav-icon">▤</span>열린 파일·자원<span class="nav-count" data-count="resources"></span></a>
+      <a href="#sockets" data-view="sockets"><span class="nav-icon">⇄</span>네트워크<span class="nav-count" data-count="sockets"></span></a>
+      <a href="#threads" data-view="threads"><span class="nav-icon">≋</span>현재 커널 호출<span class="nav-count" data-count="threads"></span></a>
+      <a href="#memory" data-view="memory"><span class="nav-icon">▥</span>메모리 구간<span class="nav-count" data-count="memory"></span></a>
+      <a href="#execution" data-view="execution"><span class="nav-icon">▷</span>실행·추적 관계<span class="nav-count" data-count="execution"></span></a>
+      <a href="#pending" data-view="pending"><span class="nav-icon">⇥</span>전달·등록 자원<span class="nav-count" data-count="pending"></span></a>
+      <a href="#forensic" data-view="forensic"><span class="nav-icon">▧</span>공격 분석</a>
+      <div class="nav-label">복구와 근거</div>
+      <a href="#catalog" data-view="catalog"><span class="nav-icon">▱</span>파일 복구 목록</a>
+      <a href="#issues" data-view="issues"><span class="nav-icon">⊙</span>수집 범위·오류<span class="nav-count" data-count="issues"></span></a>
+      <a href="#evidence" data-view="evidence"><span class="nav-icon">⌗</span>원본 분석 결과</a>
+    </nav>
+    <div class="input-note"><span class="small-label">현재 입력</span><strong>memory.lime</strong><span id="input-size">—</span><span class="small-label">고정 ISF</span><span class="kernel-short">6.18.56 · amzn2023</span><span class="locked">▣ 커널 설명 파일 연결됨</span></div>
+  </aside>
+  <div class="navigation-resizer" role="separator" aria-orientation="vertical" aria-label="왼쪽 메뉴와 본문 너비 조절" aria-controls="workspace-navigation" tabindex="0" title="좌우로 드래그 · 두 번 누르면 기본 너비"></div>
+  <main>
+    <div class="page-heading"><div><div class="eyebrow" id="breadcrumb">커널 분석</div><h1 id="page-title">증거 탐색</h1><p id="page-description">프로세스에서 시작해 파일, 통신, 현재 호출을 따라갑니다.</p></div><div class="heading-actions"><button id="input-button" class="button">＋ 입력 파일</button><a class="button" id="download-result" href="/api/artifact?name=result">↓ 결과 내보내기</a></div></div>
+    <div id="job-banner" class="job-banner hidden" role="status"></div>
+    <section class="search-panel" aria-label="결과 검색"><form id="search-form"><span class="search-symbol">⌕</span><input id="search" aria-label="분석 결과 검색" placeholder="PID, FD, 파일 경로 또는 IP 주소 검색" autocomplete="off"><span class="search-bound">현재 수집본</span><button class="search-button" type="submit">검색</button></form><div class="search-meta"><span id="search-scope">현재 수집본의 관측값</span><span>검색 예: <button class="query-example" data-query="protocol=TCP">protocol=TCP</button><button class="query-example" data-query="/work">/work</button><button class="query-example" data-query="memfd">memfd</button></span></div></section>
+    <div id="view-content" aria-live="polite"><div class="loading">분석 결과를 읽고 있습니다.</div></div>
+  </main>
+</div>
+<footer class="console-statusbar"><div id="capture-status" class="status-line"><span class="status-pill">결과 불러오는 중</span></div><span class="status-tail">읽기 전용 · 고정 ISF</span></footer>
+<section id="inspector" class="inspector hidden" role="dialog" aria-modal="false" aria-labelledby="detail-title"><header><div><div class="eyebrow" id="detail-type">RESOURCE</div><h2 id="detail-title">상세 정보</h2></div><button id="close-detail" class="icon-button" aria-label="상세 닫기">×</button></header><div id="detail-tabs" class="tabs"></div><div id="detail-content" class="detail-content"></div></section>
+<dialog id="input-dialog">
+  <form id="input-form"><header class="dialog-heading"><div><div class="eyebrow">NEW ANALYSIS</div><h2>메모리 수집본 열기</h2></div><button type="button" id="close-input" class="icon-button" aria-label="입력 창 닫기">×</button></header>
+    <p class="dialog-intro">덤프와 수집 기록을 연결하면 기존 분석 스크립트로 결과를 만듭니다.</p>
+    <div class="source-tabs" role="tablist"><button type="button" class="active" data-source="sample">예제 수집본</button><button type="button" data-source="path">PC의 수집 폴더</button><button type="button" data-source="upload">파일 선택</button></div>
+    <div class="source-section" id="source-sample"><div class="sample-card"><span class="file-mark">▤</span><div><strong id="sample-name">수집본</strong><p id="sample-target">Pod 정보</p><span id="sample-meta">memory.lime + manifest.json + ranges.jsonl</span></div><span class="tag green">입력 확인됨</span></div><p class="field-help">원본 파일을 그대로 읽습니다. 이미 만든 결과를 열거나 새 분석을 실행할 수 있습니다.</p><label class="check-line"><input id="reuse-result" type="checkbox" checked>검증한 기존 결과 바로 열기</label></div>
+    <div class="source-section hidden" id="source-path"><label class="field-label" for="case-path">KernelDump 수집 폴더</label><input id="case-path" class="text-input" placeholder="manifest.json, ranges.jsonl, memory.lime이 있는 폴더"><p class="field-help">이 PC에서 접근할 수 있는 폴더의 전체 경로를 입력하세요.</p></div>
+    <div class="source-section hidden" id="source-upload"><div class="file-grid"><label class="file-field">메모리 덤프 <span>필수</span><input type="file" id="file-memory" accept=".lime,.partial"><small>memory.lime</small></label><label class="file-field">KernelDump manifest <span>필수</span><input type="file" id="file-manifest" accept=".json"><small>manifest.json</small></label><label class="file-field">수집 범위 기록 <span>필수</span><input type="file" id="file-ranges" accept=".jsonl"><small>ranges.jsonl</small></label><label class="file-field">PodDump manifest <span>선택</span><input type="file" id="file-poddump" accept=".json" multiple><small>프로세스 선택과 실행 식별 확인</small></label></div><p class="field-help">파일은 이 PC의 로컬 분석 서버로만 전달됩니다.</p></div>
+    <div class="fixed-isf"><span class="isf-lock">▣</span><div><strong>ISF 고정</strong><span id="fixed-isf">6.18.56-125.164.amzn2023.x86_64</span></div><span class="tag">Linux x86-64</span></div>
+    <label class="field-label" for="pid-input">호스트 PID <span class="optional">선택</span></label><input id="pid-input" class="text-input" placeholder="비워 두면 수집 기록의 Pod 또는 PodDump 대상 사용"><p class="field-help">직접 고르려면 쉼표로 구분합니다. 예: 5004, 5055</p>
+    <div id="input-error" class="form-error hidden" role="alert"></div><div id="upload-progress" class="hidden"><label id="upload-label">파일 전달 중</label><progress id="upload-bar" max="100" value="0"></progress></div>
+    <div class="dialog-footer"><span>프로세스·네트워크는 선택 대상 / 파일 복구 목록은 노드 전체</span><button type="submit" id="run-analysis" class="primary-button">분석 결과 열기 →</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status" class="toast hidden"></div>
+</body></html>

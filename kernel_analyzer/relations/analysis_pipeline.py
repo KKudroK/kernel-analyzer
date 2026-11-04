@@ -227,8 +227,9 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
         network = SocketRelations(reader, resources.files, fd_owners.owners, connections.ct_index)
         assembly = RelationAssembly(catalog, resources, fd_owners, network)
         activity_inputs = ActivityInputs(reader, MappingProxyType(catalog.tasks), catalog.threads,
-                                        MappingProxyType(fd_owners.tables), MappingProxyType(resources.files))
-        activity_analyzer = Activity(activity_inputs, activity_layout, max_activity_nodes, payload_bytes) if activity else None
+                                        MappingProxyType(fd_owners.tables), MappingProxyType(resources.files), resources.decode_file)
+        activity_analyzer = Activity(activity_inputs, activity_layout, max_activity_nodes, payload_bytes,
+                                     read_user_arguments=contents) if activity else None
         if need_fd:
             fd_owners.index_owners()
         if need_network:
@@ -281,6 +282,9 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                     for thread in value.get('activity', {}).get('threads', [])
                     for target in (thread.get('wait_target') or {}, thread.get('directory_fd') or {})
                     if target.get('file_address')}
+                current_files.update(target['file_address']
+                    for thread in value.get('activity', {}).get('threads', [])
+                    for target in thread.get('syscall_details', {}).get('fd_links', []) if target.get('file_address'))
                 current = assembly.process(pid, paths, file_addresses=current_files)
                 for group in ('files', 'network', 'ipc'):
                     value[group] = current[group]
@@ -309,7 +313,10 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                     if group != 'files' or item.get('kind') == 'regular':
                         expansion_neighbors.update(found)
             for thread in value.get('activity', {}).get('threads', []):
-                for target in thread.get('target_processes') or []:
+                call_targets = list(thread.get('target_processes') or [])
+                call_targets.extend(target for link in thread.get('syscall_details', {}).get('process_links', [])
+                                    for target in link.get('targets', []) if target.get('pid') is not None)
+                for target in call_targets:
                     other = target['pid']
                     if other != pid:
                         neighbors.add(other)
@@ -382,6 +389,7 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                        any(v['errors'] for v in network.sockets.values()) or
                        (conntrack and connections.conntrack['status'] != 'complete_in_hash'))
         return {'schema_version': 1, 'status': 'partial' if partial else 'analyzed_in_supported_scope',
+                'activity_file_index': activity_analyzer.referenced_files if activity_analyzer else {},
                 **({'analysis_feature': feature} if feature != 'all' else {}),
                 **({'contents': content_result} if contents else {}),
                 'processes': dict(sorted(processes.items(), key=lambda x: int(x[0]))),

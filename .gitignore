@@ -45,3 +45,7 @@ dist/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local web settings and optional decoder installation
+web/config.local.json
+web/vendor/
