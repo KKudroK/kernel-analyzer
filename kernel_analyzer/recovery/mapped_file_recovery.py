@@ -216,7 +216,7 @@ def export_group(group, blocks, conflicts, output, directory, remaining, *, scan
         if not runs or runs[-1][-1][0] + len(runs[-1][-1][1]) != offset:
             runs.append([])
         runs[-1].append((offset, data))
-    complete = group["size"] > 0 and not missing and not conflicts
+    complete = group["size"] > 0 and not missing and not conflicts and not group.get("issues")
     for run in runs:
         offset, length = run[0][0], sum(len(data) for _, data in run)
         name = safe_name(group["paths"]) if complete else f"offset-{offset:016x}-length-{length:x}.bin"
@@ -249,19 +249,24 @@ def export_group(group, blocks, conflicts, output, directory, remaining, *, scan
 def recover_group(group, walker, output, directory, budget, max_file_bytes, *, scan_only=False):
     group.update(pages=[], issues=[])
     blocks, conflicts = {}, {}
-    if group["size"] > max_file_bytes:
-        export_group(group, blocks, conflicts, output, directory, budget["output_remaining"], scan_only=scan_only)
-        group["status"] = "file_size_limit"
-        return
+    # Bound attempted bytes per group, not the inode's entire observed size.
+    # A large file can still have small, useful resident mapped ranges.
+    remaining = max_file_bytes
+    limited = False
     for mapping in group["mappings"]:
         start, end = int(mapping["start"], 16), int(mapping["end"], 16)
         base = mapping["file_offset_bytes"]
         for displacement in range(0, max(0, min(end - start, group["size"] - base)), PAGE):
             offset, virtual = base + displacement, start + displacement
             length = min(PAGE, group["size"] - offset)
+            if length > remaining:
+                group["issues"].append({"stage": "payload", "error": "Per-file examined-byte limit reached"})
+                limited = True
+                break
             if length > budget["read_remaining"]:
                 group["issues"].append({"stage": "payload", "error": "Global examined-byte limit reached"})
                 break
+            remaining -= length
             budget["read_remaining"] -= length
             page = {"file_offset": offset, "virtual_address": hex(virtual), "bytes": length,
                     "vma_address": mapping["vma_address"], "status": "unavailable"}
@@ -280,6 +285,10 @@ def recover_group(group, walker, output, directory, budget, max_file_bytes, *, s
             except (EvidenceError, OSError) as exc:
                 page["error"] = str(exc)
             group["pages"].append(page)
+        if limited:
+            break
+    group["per_file_read_limit_reached"] = limited
+    group["examined_bytes"] = max_file_bytes - remaining
     export_group(group, blocks, conflicts, output, directory, budget["output_remaining"], scan_only=scan_only)
     budget["output_remaining"] -= group["output_bytes"]
 
@@ -306,7 +315,8 @@ def recover_all(backend, output, *, max_tasks=200000, max_vmas=1000000,
             relative = directory / "report.json"
             save_json(output / relative, group)
             summary = {key: group[key] for key in ("host_pid", "comm", "inode_address", "inode", "device", "paths",
-                "unlinked_inode", "size", "status", "recovered_bytes", "output_bytes", "complete_file")}
+                "unlinked_inode", "size", "status", "recovered_bytes", "output_bytes", "complete_file",
+                "examined_bytes", "per_file_read_limit_reached")}
             summary["report"] = relative.as_posix()
             summary["file_identity"] = group.get("file_identity")
             summaries.append(summary)
@@ -325,6 +335,7 @@ def recover_all(backend, output, *, max_tasks=200000, max_vmas=1000000,
         "mode": "scan_only" if scan_only else "export", "content_saved": not scan_only,
         "target_path_input": None, "original_file_input": None, "traversal": traversal,
         "limits": {"max_tasks": max_tasks, "max_vmas": max_vmas, "max_file_bytes": max_file_bytes,
+                   "max_file_bytes_semantics": "attempted_mapped_bytes_per_file_instance",
                    "max_read_bytes": max_read_bytes, "max_output_bytes": max_output_bytes},
         "processes": processes, "process_count": len(processes), "file_instances": len(groups),
         "counts": dict(counts), "examined_bytes": max_read_bytes - budget["read_remaining"],

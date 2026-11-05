@@ -199,6 +199,7 @@ class CodeTamperingDetector:
         perms = f"{'r' if is_read else '-'}{'w' if is_write else '-'}{'x'}"
         page_count = (vma_end - vma_start) >> 12
         capped = min(page_count, MAX_PAGES_PER_VMA)
+        vma_page_limit_reached = page_count > MAX_PAGES_PER_VMA
         if page_count > MAX_PAGES_PER_VMA:
             self.issues.issue('anon_vma_page_limit', f'Capped anonymous exec VMA scan at {MAX_PAGES_PER_VMA} of {page_count} pages',
                               vma_start=hex(vma_start), vma_end=hex(vma_end))
@@ -207,6 +208,7 @@ class CodeTamperingDetector:
         writable_pte_pages = 0
         elf_header_pages = []
         sample_pages = []
+        sample_limit_reached = False
         for idx in range(capped):
             vaddr = vma_start + (idx << 12)
             try:
@@ -221,6 +223,11 @@ class CodeTamperingDetector:
             if pte_writable:
                 writable_pte_pages += 1
             if len(sample_pages) >= MAX_ANON_EXEC_PAGES:
+                if not sample_limit_reached:
+                    self.issues.issue('anon_exec_sample_limit',
+                                      f'Only the first {MAX_ANON_EXEC_PAGES} present pages were sampled',
+                                      vma_start=hex(vma_start), vma_end=hex(vma_end))
+                    sample_limit_reached = True
                 continue
             raw_page = None
             source_info = None
@@ -267,6 +274,10 @@ class CodeTamperingDetector:
             'is_rwx_vma': is_write,
             'present_pages': present_pages,
             'nonpresent_pages': nonpresent_pages,
+            'pages_examined': capped,
+            'vma_page_limit_reached': vma_page_limit_reached,
+            'sampled_pages': len(sample_pages),
+            'sample_limit_reached': sample_limit_reached,
             'writable_pte_pages': writable_pte_pages,
             'elf_header_pages': elf_header_pages,
             'sample_pages': sample_pages,

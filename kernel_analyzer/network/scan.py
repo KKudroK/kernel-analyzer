@@ -17,14 +17,15 @@ BASE = Path(__file__).resolve().parent
 
 LIMITATIONS = [
     'Saved dump analysis only; no live capture and no captured code execution.',
-    'Initial PID namespace process leaders and their FD tables only; no orphan or thread-only sockets.',
-    'IPv4/IPv6 TCP/UDP only; no AF_UNIX, netlink, conntrack, eBPF maps, backlog or NIC queues.',
+    'Initial PID namespace process leaders and their thread FD tables; no orphan or unlisted socket objects.',
+    'FD-owned IPv4/IPv6 TCP/UDP and AF_UNIX queues; no netlink, conntrack, eBPF maps, backlog or NIC queues in this command.',
     'Socket endpoints are not per-datagram peers; unconnected UDP may have an unset remote endpoint.',
     'Raw skb bytes can contain protocol headers or ciphertext; text-like bytes do not prove an application protocol.',
     'TCP output is the readable contiguous receive-queue suffix from copied_seq, not a full connection transcript.',
     'Socket queue stage alone does not decrypt TLS; see evidence.json for TLS findings. No independent Kubernetes Pod attribution.',
     'Page fragments require x86-64 vmemmap and 4 KiB pages; NET_IOV-backed fragments are unsupported.',
-    'Missing bytes are never zero-filled. Failed skb reconstruction does not erase other readable skbs.',
+    'Missing bytes are never zero-filled. A readable skb prefix is exported separately from a complete buffer.',
+    'A forward pointer with a broken reverse link yields an unattributed byte candidate, never a verified socket payload.',
     'Live acquisition is non-atomic; empty or missing queues do not establish absence of past traffic.',
 ]
 
@@ -68,6 +69,31 @@ def discover_pids(backend, limit):
     return sorted(set(result)), errors
 
 
+def process_threads(backend, leader, limit):
+    """Follow the same signal.thread_head route as Pod-scoped collection."""
+    yield leader
+    signal = int(leader.signal)
+    require(signal != 0, 'Process leader has no signal_struct')
+    head = backend.norm(signal + backend.kernel.get_type('signal_struct').relative_child_offset('thread_head'))
+    offset = backend.kernel.get_type('task_struct').relative_child_offset('thread_node')
+    current = int(backend.obj('list_head', head).next)
+    previous, seen = head, set()
+    while backend.norm(current) != head:
+        require(current != 0 and backend.norm(current) not in seen and len(seen) < limit,
+                'Thread list cycle, null link or limit')
+        seen.add(backend.norm(current))
+        link = backend.obj('list_head', current)
+        require(backend.norm(int(link.prev)) == previous, 'Thread list backlink mismatch')
+        thread = backend.obj('task_struct', current - offset)
+        require(int(thread.tgid) == int(leader.pid) and int(thread.pid) > 0,
+                'Thread PID/TGID mismatch')
+        if backend.norm(thread.vol.offset) != backend.norm(leader.vol.offset):
+            yield thread
+        previous, current = backend.norm(current), int(link.next)
+    require(backend.norm(int(backend.obj('list_head', head).prev)) == previous,
+            'Thread list closing backlink mismatch')
+
+
 def validate_paths(case, symbols, output, cache):
     case, symbols = case.resolve(strict=True), symbols.resolve(strict=True)
     symbol_dir = symbols if symbols.is_dir() else symbols.parent
@@ -79,7 +105,7 @@ def validate_paths(case, symbols, output, cache):
     return case, symbol_dir
 
 
-def plaintext_index(records, buffers):
+def plaintext_index(records, buffers, unverified_references=None):
     references = {}
     for row in records:
         for queue in row['queues']:
@@ -92,8 +118,12 @@ def plaintext_index(records, buffers):
     for key, row in buffers.items():
         payload = row.get('payload', {})
         if 'text_file' in payload:
-            results.append({'skb': key, **payload, 'socket_references': references.get(key, []),
-                            'classification': 'Decoded text candidate; encoding may be ambiguous; protocol not inferred'})
+            results.append({'skb': key, **payload, 'skb_status': row.get('status'),
+                            'socket_references': references.get(key, []),
+                            'unverified_queue_references': (unverified_references or {}).get(key, []),
+                            'classification': ('Decoded text candidate; socket ownership unverified'
+                                               if key not in references else
+                                               'Decoded text candidate; encoding may be ambiguous; protocol not inferred')})
     return results
 
 
@@ -116,21 +146,29 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
         pids, discovery_errors = discover_pids(backend, args.max_tasks) if not args.pid else (sorted(set(args.pid)), [])
         candidates, processes = {}, []
         for index, pid in enumerate(pids):
-            backend.issues = []
-            fds = list_process_fds(backend, pid, args.max_tasks, args.max_fds)
-            save_json(args.output / 'processes' / f'pid-{pid}.json', fds)
-            processes.append({'pid': pid, 'status': fds['status'], 'process': fds['process'],
-                              'fd_report': f'processes/pid-{pid}.json'})
-            for fd in fds['fds']:
-                if args.fd is not None and fd['fd'] not in args.fd:
-                    continue
-                file = fd.get('file') or {}
-                if file.get('type') != 'SOCKET':
-                    continue
-                filp = int(file['file_address'], 16)
-                candidates.setdefault(filp, []).append({'pid': pid, 'fd': fd['fd'],
-                    'comm': (fds['process'] or {}).get('comm'), 'fd_status': fd['status'],
-                    'fd_slot_evidence': fd['evidence']['slot']})
+            try:
+                leader = backend.find_process(pid, args.max_tasks)
+                require(leader is not None, f'Process leader {pid} absent from task list')
+                for thread in process_threads(backend, leader, args.max_tasks):
+                    backend.issues = []
+                    tid = int(thread.pid)
+                    fds = list_process_fds(backend, pid, args.max_tasks, args.max_fds, task=thread)
+                    path = f'processes/pid-{pid}-tid-{tid}.json'
+                    save_json(args.output / path, fds)
+                    processes.append({'pid': pid, 'tid': tid, 'status': fds['status'],
+                                      'process': fds['process'], 'fd_report': path})
+                    for fd in fds['fds']:
+                        if args.fd is not None and fd['fd'] not in args.fd:
+                            continue
+                        file = fd.get('file') or {}
+                        if file.get('type') != 'SOCKET':
+                            continue
+                        filp = int(file['file_address'], 16)
+                        candidates.setdefault(filp, []).append({'pid': pid, 'tid': tid, 'fd': fd['fd'],
+                            'comm': (fds['process'] or {}).get('comm'), 'fd_status': fd['status'],
+                            'fd_slot_evidence': fd['evidence']['slot']})
+            except backend.errors as exc:
+                discovery_errors.append(f'PID {pid} thread/FD discovery: {exc}')
             if (index + 1) % 25 == 0:
                 print(f'Examined FD tables: {index + 1}/{len(pids)}', file=progress_stream or sys.stdout, flush=True)
         records = []
@@ -142,7 +180,7 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
             if data:
                 probe.buffers[key]['payload'] = export_bytes(args.output,
                     Path('payloads') / ('skb-' + key[2:] + '.bin'), data, args.encoding)
-        texts = plaintext_index(records, probe.buffers)
+        texts = plaintext_index(records, probe.buffers, probe.unverified_references)
         save_json(args.output / 'plaintext.json', texts)
         with (args.output / 'plaintext.txt').open('x', encoding='utf-8', newline='\n') as stream:
             stream.write('Text candidates from socket queues. Full bytes: payloads/*.bin and *.txt\n')
@@ -155,19 +193,31 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
                 if decoding['ambiguous']:
                     stream.write('다른 해석 후보도 있습니다. plaintext.json의 decoding.candidates를 확인하세요.\n')
                 for ref in item['socket_references']:
-                    owners = ', '.join(f'PID {o["pid"]} FD {o["fd"]}' for o in ref['owners'])
-                    stream.write(f'{owners} | {ref["protocol_name"]} | '
-                                 f'[{ref["local_ip"]}]:{ref["local_port"]} -> '
-                                 f'[{ref["remote_ip"]}]:{ref["remote_port"]} | {ref["queue"]}\n')
+                    owners = ', '.join(f'PID {o["pid"]} TID {o.get("tid", o["pid"])} FD {o["fd"]}'
+                                       for o in ref['owners'])
+                    if ref['protocol_name'] == 'UNIX':
+                        stream.write(f'{owners} | UNIX | {ref["queue"]}\n')
+                    else:
+                        stream.write(f'{owners} | {ref["protocol_name"]} | '
+                                     f'[{ref["local_ip"]}]:{ref["local_port"]} -> '
+                                     f'[{ref["remote_ip"]}]:{ref["remote_port"]} | {ref["queue"]}\n')
+                if item['unverified_queue_references'] and not item['socket_references']:
+                    stream.write('큐 역방향 연결 불일치: 소켓 소유 관계 미확정\n')
                 # JSON escaping prevents captured controls from affecting the index display.
                 stream.write(json.dumps(item['text_preview'], ensure_ascii=False) + '\n\n')
         incomplete = bool(discovery_errors or case.manifest['status'] != 'complete_for_policy'
             or any(p['status'] not in ('ok', 'no_files_struct') for p in processes)
-            or any(r['status'] == 'partial' for r in records))
+            or any(r['status'] == 'partial' for r in records)
+            or any(r['status'] != 'complete' for r in probe.buffers.values()))
         summary = {'status': 'partial' if incomplete else 'complete_within_scope',
-                   'processes_examined': len(processes), 'socket_file_candidates': len(records),
+                   'processes_examined': len(pids), 'thread_fd_tables_examined': len(processes),
+                   'socket_file_candidates': len(records),
                    'socket_status_counts': dict(Counter(r['status'] for r in records)),
-                   'ip_socket_count': sum('protocol_name' in r for r in records),
+                   'ip_socket_count': sum(r.get('family') in (2, 10) and 'protocol_name' in r
+                                          for r in records),
+                   'unix_socket_count': sum(r.get('family') == 1 and r.get('protocol_name') == 'UNIX'
+                                            for r in records),
+                   'unverified_forward_skb_count': len(probe.unverified_references),
                    'unique_skb_count': len(probe.buffers),
                    'skb_status_counts': dict(Counter(r['status'] for r in probe.buffers.values())),
                    'nonempty_payload_count': sum(bool(data) for data in probe.payloads.values()),
@@ -191,10 +241,17 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
         for row in records:
             if 'protocol_name' not in row:
                 continue
-            owners = ','.join(f'{o["pid"]}/{o["fd"]}' for o in row['owners'])
-            lines.append(f'{owners} | {row["protocol_name"]} | [{row.get("local_ip", "?")}]:{row.get("local_port", "?")} | '
-                         f'[{row.get("remote_ip", "?")}]:{row.get("remote_port", "?")} | '
-                         f'{row.get("state_name") or "-"} | {row.get("unique_buffer_bytes", "?")} | {row["status"]}')
+            owners = ','.join(f'{o["pid"]}:{o.get("tid", o["pid"])}/{o["fd"]}' for o in row['owners'])
+            if row['protocol_name'] == 'UNIX':
+                unix_name = json.dumps(row.get('unix_name') or row.get('unix_address') or 'unnamed',
+                                       ensure_ascii=False)
+                lines.append(f'{owners} | UNIX | {unix_name} | '
+                             f'{row.get("peer_sock_address") or "?"} | - | '
+                             f'{row.get("unique_buffer_bytes", "?")} | {row["status"]}')
+            else:
+                lines.append(f'{owners} | {row["protocol_name"]} | [{row.get("local_ip", "?")}]:{row.get("local_port", "?")} | '
+                             f'[{row.get("remote_ip", "?")}]:{row.get("remote_port", "?")} | '
+                             f'{row.get("state_name") or "-"} | {row.get("unique_buffer_bytes", "?")} | {row["status"]}')
         (args.output / 'sockets.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
         if console_summary:
             print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)

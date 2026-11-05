@@ -536,7 +536,7 @@ class ProcessPeeker:
                     decoded_args: dict[str, Any] = {}
                     if number in SYSCALLS:
                         syscall_name = SYSCALLS[number][0]
-                        syscall_status = 'verified_saved_context'
+                        syscall_status = 'saved_number_known_call_path_unverified'
                         if number in SYSCALL_ARGUMENTS:
                             decoded_args = syscall_arguments(number, raw_regs)
                     return {
@@ -568,7 +568,7 @@ class ProcessPeeker:
                     decoded_args = {}
                     if orig_ax in SYSCALLS:
                         syscall_name = SYSCALLS[orig_ax][0]
-                        syscall_status = 'verified_saved_context'
+                        syscall_status = 'core_saved_number_known_call_path_unverified'
                         if orig_ax in SYSCALL_ARGUMENTS and len(raw_regs) >= 9:
                             decoded_args = syscall_arguments(orig_ax, raw_regs)
                     if ip:
@@ -677,7 +677,8 @@ class ProcessPeeker:
                 }
 
             syscall_peeks: list[dict[str, Any]] = []
-            if syscall_status == 'verified_saved_context':
+            if syscall_status in ('saved_number_known_call_path_unverified',
+                                  'core_saved_number_known_call_path_unverified'):
                 args = t.get('syscall_arguments') or {}
                 for arg_key, role in (
                     ('path_address', 'cstring'),

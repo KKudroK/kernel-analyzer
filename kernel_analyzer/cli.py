@@ -60,6 +60,7 @@ def main(argv=None):
         out = args.output.resolve()
         require(not out.exists(), 'Output directory already exists')
         symbols = args.symbols.resolve(strict=True)
+        symbol_sha256 = sha256_file(symbols) if symbols.is_file() else None
         inputs = [symbols if symbols.is_dir() else symbols.parent]
         if args.case:
             case = DumpCase(args.case)
@@ -70,6 +71,8 @@ def main(argv=None):
             image = args.file.resolve(strict=True)
             inputs.append(image.parent)
             capture = {'image': str(image), 'lime_sha256': sha256_file(image), 'atomic': False}
+        if symbol_sha256 is not None:
+            capture['symbols_sha256'] = symbol_sha256
         for path in args.manifest or []:
             inputs.append(path.resolve() if path.is_dir() else path.resolve().parent)
         require(not any(out == p or out.is_relative_to(p) for p in inputs), 'Output must be outside input directories')
@@ -117,11 +120,26 @@ def main(argv=None):
                             from .relations.process_identity import load_manifests
                             _, manifest_targets = load_manifests(args.manifest)
                             target_pids = sorted(manifest_targets.keys())
+                        require(bool(target_pids), 'No process targets in supplied PodDump manifests')
+                        manifest_validation = None
+                        if args.manifest:
+                            from .relations.analysis_pipeline import analyze_dump as analyze_relations
+                            identity_result = analyze_relations(
+                                image, symbols, args.manifest, target_pids,
+                                out / 'cache', feature='identity')
+                            scope = identity_result['scope']
+                            skipped = sorted(set(scope['missing_pids']) |
+                                             set(scope['identity_rejected_pids']))
+                            manifest_validation = {'requested_pids': target_pids,
+                                                   'skipped_pids': skipped,
+                                                   'basis': 'same_dump_PodDump_identity_match'}
+                            target_pids = [pid for pid in target_pids if pid not in skipped]
                         core_opts = []
                         for cdir in (args.core_dir or args.manifest or []):
                             core_opts += ['--core-dir', str(cdir)]
                         sub_results = {}
-                        worst = 0
+                        worst = 2 if manifest_validation and manifest_validation['skipped_pids'] else 0
+                        (out / mode).mkdir(parents=True, exist_ok=True)
                         for pid in target_pids:
                             pid_dir = out / mode / f'pid_{pid}'
                             pid_dir.mkdir(parents=True, exist_ok=True)
@@ -142,7 +160,9 @@ def main(argv=None):
                                 pid_entry[cname] = str(cfile.relative_to(out))
                             sub_results[str(pid)] = pid_entry
                         report = f'{mode}/summary.json'
-                        save(out / report, {'mode': mode, 'pids': target_pids, 'outputs': sub_results})
+                        save(out / report, {'mode': mode, 'pids': target_pids,
+                                            'manifest_validation': manifest_validation,
+                                            'outputs': sub_results})
                         code = worst
                     else:
                         from .recovery.file_selection import cli as run
@@ -175,6 +195,13 @@ def main(argv=None):
         input_valid = False
         try:
             require(sha256_file(image) == capture['lime_sha256'], 'Input dump changed during analysis')
+            if args.case:
+                require(sha256_file(case.directory / 'manifest.json') == capture['manifest_sha256'],
+                        'KernelDump manifest changed during analysis')
+                require(sha256_file(case.ledger) == capture['ranges_sha256'],
+                        'KernelDump range ledger changed during analysis')
+            if symbol_sha256 is not None:
+                require(sha256_file(symbols) == symbol_sha256, 'ISF changed during analysis')
             input_valid = True
         except (EvidenceError, OSError) as exc:
             envelope['errors'].append({'stage':'input_integrity','error':str(exc)})
