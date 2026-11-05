@@ -17,6 +17,7 @@ class Inspector:
         self.output = output
         self.layouts = {}
         self.buffers = {}
+        self.unverified_references = {}
 
     def find(self, kind, member):
         cache_key = (kind, member)
@@ -99,7 +100,8 @@ class Inspector:
         return key
 
     def queue(self, name, address):
-        row = {'name': name, 'head_address': hex(address), 'buffers': [], 'errors': []}
+        row = {'name': name, 'head_address': hex(address), 'buffers': [],
+               'unverified_buffers': [], 'errors': []}
         try:
             qlen = self.field('sk_buff_head', address, 'qlen')
             first = self.field('sk_buff_head', address, 'next')
@@ -113,8 +115,19 @@ class Inspector:
                 require(at != 0 and at not in visited and len(visited) < 4096,
                         'Broken/cyclic/unbounded socket queue')
                 visited.add(at)
-                require(self.field('sk_buff', at, 'prev') == previous,
-                        'Queue reverse link mismatch')
+                back = self.field('sk_buff', at, 'prev')
+                if back != previous:
+                    # The collector is non-atomic. Keep this bounded byte
+                    # candidate, but never claim that the socket owns it.
+                    key = self.buffer(at)
+                    row['unverified_buffers'].append(key)
+                    self.unverified_references.setdefault(key, []).append({
+                        'queue': name, 'head_address': hex(address),
+                        'forward_pointer': hex(at), 'expected_prev': hex(previous),
+                        'observed_prev': hex(back),
+                        'reason': 'queue_reverse_link_mismatch',
+                        'backlink_evidence': self.evidence('sk_buff', at, 'prev')})
+                    require(False, 'Queue reverse link mismatch')
                 row['buffers'].append(self.buffer(at))
                 previous, at = at, self.field('sk_buff', at, 'next')
             require(previous == last, 'Queue tail mismatch')
@@ -185,6 +198,8 @@ class FragmentInspector(Inspector):
         self.visiting.add(address)
         row = {'skb_address': key, 'errors': [], 'segments': []}
         self.buffers[key] = row
+        chunks = []
+        assembled = 0
         try:
             values = {name: self.field('sk_buff', address, name)
                       for name in ('len', 'data_len', 'head', 'data', 'tail', 'end')}
@@ -200,8 +215,6 @@ class FragmentInspector(Inspector):
                     <= values['head'] + values['end'], 'Invalid skb head bounds')
             require(values['head'] + values['tail'] - values['data'] == linear,
                     'Head length does not match data/tail')
-            chunks = []
-            assembled = 0
             if linear:
                 chunks.append(self.b.layer.read(values['data'], linear, pad=False))
                 assembled += linear
@@ -259,7 +272,8 @@ class FragmentInspector(Inspector):
                     require(len(linked) < 4096 and frag_list not in linked, 'Cyclic/unbounded frag_list')
                     linked.append(frag_list)
                     child_key = self.buffer(frag_list)
-                    require(child_key in self.payloads, 'Child skb data is missing')
+                    require(self.buffers[child_key]['status'] == 'complete' and child_key in self.payloads,
+                            'Child skb data is incomplete')
                     require(assembled + len(self.payloads[child_key]) <= values['len'],
                             'Fragment list exceeds skb length')
                     chunks.append(self.payloads[child_key])
@@ -274,6 +288,13 @@ class FragmentInspector(Inspector):
         except Exception as exc:
             row['status'] = 'partial_or_invalid'
             row['errors'].append(f'{type(exc).__name__}: {exc}')
+            if assembled and chunks:
+                prefix = b''.join(chunks)
+                require(len(prefix) == assembled, 'Recovered skb prefix length mismatch')
+                self.payloads[key] = prefix
+                row.update(status='partial_prefix', recovered_bytes=len(prefix),
+                           sha256=hashlib.sha256(prefix).hexdigest(),
+                           payload_scope='contiguous_start_of_skb_only')
         finally:
             self.visiting.remove(address)
         return key
@@ -340,7 +361,8 @@ def receive_stream(probe, sock, queue, output, name):
         row['copied_seq_evidence'] = probe.evidence('tcp_sock', sock, 'copied_seq')
         segments = []
         for key in queue['buffers']:
-            require(key in probe.payloads, f'Unreadable skb {key}')
+            require(key in probe.payloads and probe.buffers[key]['status'] == 'complete',
+                    f'Incomplete skb {key} cannot form a verified TCP stream')
             cb = probe.address('sk_buff', int(key, 16), 'cb')[0]
             item = {'skb': key, 'seq': probe.field('tcp_skb_cb', cb, 'seq'),
                     'end_seq': probe.field('tcp_skb_cb', cb, 'end_seq'),
@@ -379,32 +401,58 @@ def inspect_socket(probe, filp, owners, all_queues):
         family = probe.field('sock_common', common, 'skc_family')
         protocol = probe.field('sock', sock, 'sk_protocol')
         row.update(socket_address=hex(socket), sock_address=hex(sock), family=family, protocol=protocol)
-        if family not in (2, 10) or protocol not in (6, 17):
+        if family not in (1, 2, 10) or (family != 1 and protocol not in (6, 17)):
             row['status'] = 'outside_scope'
             return row
-        row.update(family_name='IPv4' if family == 2 else 'IPv6',
-                   protocol_name='TCP' if protocol == 6 else 'UDP')
-        state = probe.field('sock_common', common, 'skc_state')
-        row['state_raw'] = state
-        row['state_name'] = TCP_STATES.get(state, 'UNKNOWN') if protocol == 6 else None
-        fields = [('local_ip', 'skc_rcv_saddr', 4), ('remote_ip', 'skc_daddr', 4)] if family == 2 else [
-                  ('local_ip', 'skc_v6_rcv_saddr', 16), ('remote_ip', 'skc_v6_daddr', 16)]
-        for label, field, size in fields:
-            address = probe.address('sock_common', common, field)[0]
-            row[label] = str(ipaddress.ip_address(b.layer.read(address, size, pad=False)))
-            row['evidence'][field] = b.evidence_at(address, size)
-        row['local_port'] = probe.field('sock_common', common, 'skc_num')
-        remote = probe.address('sock_common', common, 'skc_dport')[0]
-        row['remote_port'] = int.from_bytes(b.layer.read(remote, 2, pad=False), 'big')
-        for field in ('skc_num', 'skc_dport', 'skc_state', 'skc_family'):
-            row['evidence'][field] = probe.evidence('sock_common', common, field)
-        row['remote_endpoint_unset'] = row['remote_port'] == 0 and int(ipaddress.ip_address(row['remote_ip'])) == 0
+        if family == 1:
+            row.update(family_name='AF_UNIX', protocol_name='UNIX',
+                       state_raw=probe.field('sock_common', common, 'skc_state'))
+            for field, label in (('peer', 'peer_sock_address'), ('addr', 'unix_address')):
+                try:
+                    value = probe.field('unix_sock', sock, field)
+                    row[label] = hex(value) if value else None
+                    row['evidence']['unix_sock.' + field] = probe.evidence('unix_sock', sock, field)
+                except Exception as exc:
+                    row['errors'].append(f'UNIX {field}: {type(exc).__name__}: {exc}')
+            if row.get('unix_address'):
+                try:
+                    address = int(row['unix_address'], 16)
+                    length = probe.field('unix_address', address, 'len')
+                    name_offset = probe.find('unix_address', 'name')[0]
+                    path_offset = probe.find('sockaddr_un', 'sun_path')[0]
+                    size = length - path_offset
+                    require(0 <= size <= 108, 'Invalid UNIX socket name length')
+                    raw = b.layer.read(address + name_offset + path_offset, size, pad=False)
+                    row['unix_name_hex'] = raw.hex()
+                    row['unix_name'] = ('@' + raw[1:].decode('utf-8', 'backslashreplace')
+                                        if raw.startswith(b'\0') else
+                                        raw.rstrip(b'\0').decode('utf-8', 'backslashreplace'))
+                except Exception as exc:
+                    row['errors'].append(f'UNIX name: {type(exc).__name__}: {exc}')
+        else:
+            row.update(family_name='IPv4' if family == 2 else 'IPv6',
+                       protocol_name='TCP' if protocol == 6 else 'UDP')
+            state = probe.field('sock_common', common, 'skc_state')
+            row['state_raw'] = state
+            row['state_name'] = TCP_STATES.get(state, 'UNKNOWN') if protocol == 6 else None
+            fields = [('local_ip', 'skc_rcv_saddr', 4), ('remote_ip', 'skc_daddr', 4)] if family == 2 else [
+                      ('local_ip', 'skc_v6_rcv_saddr', 16), ('remote_ip', 'skc_v6_daddr', 16)]
+            for label, field, size in fields:
+                address = probe.address('sock_common', common, field)[0]
+                row[label] = str(ipaddress.ip_address(b.layer.read(address, size, pad=False)))
+                row['evidence'][field] = b.evidence_at(address, size)
+            row['local_port'] = probe.field('sock_common', common, 'skc_num')
+            remote = probe.address('sock_common', common, 'skc_dport')[0]
+            row['remote_port'] = int.from_bytes(b.layer.read(remote, 2, pad=False), 'big')
+            for field in ('skc_num', 'skc_dport', 'skc_state', 'skc_family'):
+                row['evidence'][field] = probe.evidence('sock_common', common, field)
+            row['remote_endpoint_unset'] = row['remote_port'] == 0 and int(ipaddress.ip_address(row['remote_ip'])) == 0
         specs = [('sock', 'sk_receive_queue', False)]
-        if protocol == 17:
+        if family != 1 and protocol == 17:
             specs.append(('udp_sock', 'reader_queue', False))
         if all_queues:
             specs += [('sock', 'sk_write_queue', False), ('sock', 'sk_error_queue', False)]
-            if protocol == 6:
+            if family != 1 and protocol == 6:
                 specs += [('sock', 'tcp_rtx_queue', True), ('tcp_sock', 'out_of_order_queue', True)]
         for kind, field, tree in specs:
             try:
@@ -413,14 +461,14 @@ def inspect_socket(probe, filp, owners, all_queues):
             except Exception as exc:
                 queue = {'name': field, 'status': 'partial', 'buffers': [], 'errors': [str(exc)]}
             row['queues'].append(queue)
-        if protocol == 6 and state != 10:
+        if family != 1 and protocol == 6 and state != 10:
             row['receive_stream'] = receive_stream(probe, sock, row['queues'][0], probe.output,
                                                     'socket-' + format(filp, 'x'))
         keys = {key for q in row['queues'] for key in q['buffers']}
         row['unique_buffer_bytes'] = sum(len(probe.payloads[key]) for key in keys if key in probe.payloads)
         row['status'] = 'decoded'
-        if (any(q['status'] == 'partial' for q in row['queues'])
-                or any(key not in probe.payloads for key in keys)
+        if (row['errors'] or any(q['status'] == 'partial' for q in row['queues'])
+                or any(key not in probe.payloads or probe.buffers[key]['status'] != 'complete' for key in keys)
                 or row.get('receive_stream', {}).get('status') == 'partial'):
             row['status'] = 'partial'
     except Exception as exc:

@@ -22,17 +22,23 @@ def file_mode_profile(banner: str) -> dict:
     Vendor backports of the flag assignment require a separately reviewed profile.
     """
     match = re.match(r"Linux version ((\d+)\.(\d+)\S*)", banner)
-    require(match is not None, "Cannot select file-mode constants: unrecognized kernel banner")
+    if match is None:
+        return {"kernel_release": None, "fmode_backing": None,
+                "basis": "unreviewed_banner", "reference": None}
     release = match.group(1)
     version = (int(match.group(2)), int(match.group(3)))
-    if release == "7.0.0-38-generic":
-        # Reviewed on the actual Ubuntu lab node against its installed headers.
+    if release in ("7.0.0-38-generic", "7.0.0-42-generic"):
+        # Reviewed against the exact Ubuntu build's installed fs.h header.
         # This is an exact vendor build rule, not unreviewed Linux 7.x support.
         return {"kernel_release": release, "fmode_backing": 1 << 24,
                 "basis": "exact_vendor_header_review",
-                "reference": "/usr/src/linux-headers-7.0.0-38/include/linux/fs.h:171"}
-    require((6, 5) <= version <= (6, 18),
-            f"No reviewed file-mode profile for Linux {release}; supported upstream series: 6.5-6.18")
+                "reference": ("/usr/src/linux-headers-7.0.0-38/include/linux/fs.h:171"
+                              if release == "7.0.0-38-generic" else
+                              "linux-headers-7.0.0-42-generic/include/linux/fs.h:171; "
+                              "sha256 28f5cf132c9e1cee6e229e731f5a5192da60d1c66764189fbf72fbb1b33cc6a8")}
+    if not (6, 5) <= version <= (6, 18):
+        return {"kernel_release": release, "fmode_backing": None,
+                "basis": "unreviewed_release", "reference": None}
     modern = version >= (6, 14)
     return {"kernel_release": release, "fmode_backing": 1 << (24 if modern else 25),
             "basis": "upstream_version_rule",
@@ -617,6 +623,8 @@ class LinuxBackend:
 
     def mapped_path(self, file):
         """Mirror file_user_path for FMODE_BACKING (notably overlayfs mappings)."""
+        require(self.file_mode_profile["fmode_backing"] is not None,
+                "File-backed VMA path requires a reviewed FMODE_BACKING profile for this kernel")
         if int(file.f_mode) & self.file_mode_profile["fmode_backing"]:
             offset = self.kernel.get_type("backing_file").relative_child_offset("file")
             backing = self.obj("backing_file", file.vol.offset - offset)
@@ -739,7 +747,8 @@ class LinuxBackend:
                 'translation_evidence': self.root_evidence,
                 'synthetic_path_renderers': ['simple_dname'],
                 'file_mode_profile': {**self.file_mode_profile,
-                                      'fmode_backing': hex(self.file_mode_profile['fmode_backing'])}}
+                                      'fmode_backing': (hex(self.file_mode_profile['fmode_backing'])
+                                                        if self.file_mode_profile['fmode_backing'] is not None else None)}}
 
     def close(self):
         self.layer.close()

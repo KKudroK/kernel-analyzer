@@ -79,6 +79,7 @@ class CoreProcessEntry:
     end_ns: int | None = None
     manifest_path: Path | None = None
     captured_runs: list[tuple[int, int]] | None = None
+    expected_segments: list[tuple[int, int, int]] | None = None
     _sha256: str | None = field(default=None, init=False, repr=False)
     _parsed: ParsedCore | None = field(default=None, init=False, repr=False)
 
@@ -93,7 +94,7 @@ class CoreProcessEntry:
 
     def open_core(self) -> ParsedCore:
         if self._parsed is None:
-            self._parsed = ParsedCore(self.core_path, self.captured_runs)
+            self._parsed = ParsedCore(self.core_path, self.captured_runs, self.expected_segments)
         return self._parsed
 
     def provenance(self, kernel_start_ns: int | None = None, kernel_end_ns: int | None = None) -> dict[str, Any]:
@@ -120,9 +121,11 @@ class CoreProcessEntry:
 class ParsedCore:
     """Validated read-only ELF64 ET_CORE image."""
 
-    def __init__(self, path: Path, captured_runs: list[tuple[int, int]] | None = None):
+    def __init__(self, path: Path, captured_runs: list[tuple[int, int]] | None = None,
+                 expected_segments: list[tuple[int, int, int]] | None = None):
         self.path = path.resolve(strict=True)
         self.file_size = self.path.stat().st_size
+        self.expected_segments = expected_segments
         self.captured_runs = None
         if captured_runs is not None:
             merged = []
@@ -177,6 +180,11 @@ class ParsedCore:
                 elif p_type == PT_NOTE and 0 < p_filesz <= 4 * 1024 * 1024 and p_offset + p_filesz <= self.file_size:
                     notes_to_parse.append((p_offset, p_filesz))
             self.segments.sort(key=lambda seg: (seg.vaddr, seg.end_vaddr))
+            if self.expected_segments is not None:
+                observed = [(seg.vaddr, seg.vaddr + seg.filesz, seg.file_offset)
+                            for seg in self.segments if seg.filesz]
+                if observed != sorted(self.expected_segments):
+                    raise CoreFormatError('PodDump captured runs disagree with Core PT_LOAD offsets')
             for n_off, n_sz in notes_to_parse:
                 stream.seek(n_off)
                 self._parse_notes(stream.read(n_sz))
@@ -388,9 +396,14 @@ class CoreIndex:
 
     def add_directory(self, directory: Path) -> None:
         manifest_files = sorted(directory.rglob('manifest.json'))
+        if len(manifest_files) > 64:
+            self.issues.append({'directory': str(directory), 'error': 'PodDump manifest discovery capped at 64 files'})
         for manifest in manifest_files[:64]:
             self.add_manifest(manifest)
-        for core_file in sorted(directory.rglob('*.core'))[:256]:
+        core_files = sorted(directory.rglob('*.core'))
+        if len(core_files) > 256:
+            self.issues.append({'directory': str(directory), 'error': 'PodDump Core discovery capped at 256 files'})
+        for core_file in core_files[:256]:
             if not any(e.core_path == core_file.resolve() for entries in self.by_pid.values() for e in entries):
                 self.add_core_file(core_file)
 
@@ -401,6 +414,11 @@ class CoreIndex:
             self.issues.append({'manifest': str(manifest_path), 'error': str(exc)})
             return
         if not isinstance(raw, dict):
+            return
+        current_schema = raw.get('tool') == 'PodDump' and raw.get('schema') == 2
+        legacy_schema = raw.get('format') == 'PodDump.Manifest'
+        if not (current_schema or legacy_schema):
+            self.issues.append({'manifest': str(manifest_path), 'error': 'Not a supported PodDump manifest'})
             return
         boot_id = raw.get('boot_id')
         node = raw.get('node')
@@ -434,6 +452,8 @@ class CoreIndex:
             'end_ns': raw.get('end_ns'),
         })
         for row in rows:
+            if current_schema and row.get('status') != 'complete':
+                continue
             identity = row.get('identity') if isinstance(row.get('identity'), dict) else row
             pid = identity.get('pid') or identity.get('host_pid') or row.get('host_pid') or row.get('pid')
             if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -448,20 +468,36 @@ class CoreIndex:
                 core_path = (manifest_dir / f'{pid}_{starttime}.core').resolve()
             else:
                 continue
+            if core_path.parent != manifest_dir:
+                self.issues.append({'manifest': str(manifest_path), 'pid': pid,
+                                    'error': 'Core path escapes PodDump collection directory'})
+                continue
             if not core_path.is_file():
                 continue
             details = row.get('details') if isinstance(row.get('details'), dict) else {}
             coverage = details.get('coverage') if isinstance(details.get('coverage'), dict) else {}
+            if current_schema and coverage.get('complete') is not True:
+                self.issues.append({'manifest': str(manifest_path), 'pid': pid,
+                                    'error': 'Core row lacks complete captured coverage'})
+                continue
+            if current_schema and not isinstance(coverage.get('captured_runs'), list):
+                self.issues.append({'manifest': str(manifest_path), 'pid': pid,
+                                    'error': 'Core row lacks captured run ledger'})
+                continue
             runs = None
             if isinstance(coverage.get('captured_runs'), list):
                 rows_valid = all(isinstance(r, dict) and type(r.get('start')) is int
                                  and type(r.get('end')) is int and 0 <= r['start'] < r['end'] <= 2**64
+                                 and (not current_schema or type(r.get('file_offset')) is int
+                                      and 0 <= r['file_offset'] < 2**64)
                                  for r in coverage['captured_runs'])
                 if not rows_valid:
                     self.issues.append({'manifest': str(manifest_path), 'pid': pid,
                                         'error': 'Invalid PodDump captured range'})
                     continue
                 runs = [(r['start'], r['end']) for r in coverage['captured_runs']]
+            expected_segments = ([(r['start'], r['end'], r['file_offset'])
+                                  for r in coverage['captured_runs']] if current_schema else None)
             entry = CoreProcessEntry(
                 pid=pid,
                 core_path=core_path,
@@ -476,6 +512,7 @@ class CoreIndex:
                 end_ns=row.get('end_ns', raw.get('end_ns')),
                 manifest_path=manifest_path.resolve(),
                 captured_runs=runs,
+                expected_segments=expected_segments,
             )
             self.by_pid.setdefault(pid, []).append(entry)
 
@@ -523,4 +560,12 @@ class CoreIndex:
             return None, 'core_execution_identity_unverified'
         if len({entry.core_path for entry in verified}) != 1:
             return None, 'ambiguous_core_for_process'
-        return verified[0], None
+        entry = verified[0]
+        try:
+            parsed = entry.open_core()
+            if entry.pid not in parsed.thread_ids:
+                raise CoreFormatError('Core NT_PRSTATUS has no matching process leader PID')
+        except (CoreFormatError, OSError) as exc:
+            self.issues.append({'core': str(entry.core_path), 'pid': pid, 'error': str(exc)})
+            return None, 'core_header_or_capture_ledger_mismatch'
+        return entry, None

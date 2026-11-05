@@ -202,23 +202,28 @@ def read_word(backend, address):
     return value, evidence
 
 
-def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576):
+def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576, *, task=None):
     """Audit both the installed pointers and allocation bitmap, with bounded reads.
 
     open_fds includes reserved slots whose file has not been installed yet. It is
     therefore not an authoritative count of readable struct file objects.
     """
     report = {"schema": 1, "tool": "process_fds", "requested_host_pid": host_pid,
-              "pid_scope": "initial_PID_namespace_process_leader_TGID", "status": "partial",
+              "pid_scope": "selected_thread_of_initial_PID_namespace_process_leader" if task is not None
+                           else "initial_PID_namespace_process_leader_TGID", "status": "partial",
               "process": None, "table": {}, "fds": [], "same_file_object_groups": [],
               "issues": backend.issues,
-              "scope": "FD table of the selected process leader; objects referenced outside this table excluded",
+              "scope": "FD table of the selected task; objects referenced outside this table excluded",
               "limitations": ["Live collection is non-atomic; bitmap/pointer conflicts are not proof of tampering.",
                   "FD references do not establish historical reads, writes, network traffic or object creation.",
                   "Same inode or same name does not establish the same open file object.",
-                  "Socket endpoints, object-specific private payloads, Pod attribution and thread-specific tables are not decoded."]}
+                  "Socket endpoints, object-specific private payloads and Pod attribution are not decoded."]}
     try:
-        task = backend.find_process(host_pid, max_tasks)
+        if task is None:
+            task = backend.find_process(host_pid, max_tasks)
+        else:
+            require(int(task.tgid) == host_pid and int(task.pid) > 0,
+                    "Selected thread does not belong to requested process")
     except backend.errors as exc:
         backend.issue("find_process", exc)
         report["status"] = "process_search_incomplete"
@@ -226,7 +231,8 @@ def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576):
     if task is None:
         report["status"] = "process_search_incomplete" if backend.issues else "not_found_in_task_list"
         return report
-    process = {"host_pid": host_pid, "task_address": hex(task.vol.offset), "comm": None, "evidence": {}, "errors": []}
+    process = {"host_pid": host_pid, "tid": int(task.pid), "task_address": hex(task.vol.offset),
+               "comm": None, "evidence": {}, "errors": []}
     report["process"] = process
     try:
         process["evidence"]["comm"] = backend.evidence(task.comm)

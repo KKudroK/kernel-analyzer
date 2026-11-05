@@ -162,10 +162,11 @@ class FileContents:
         except AnalysisError as exc:
             capture.errors.append(str(exc))
         out.update(capture.result())
-        out['complete_file_bytes'] = bool(out['tree_complete'] and size is not None and
+        out['complete_observed_bytes'] = bool(out['tree_complete'] and size is not None and
             capture.recovered == size and not capture.errors and not out['unrecovered_ranges'])
         out['all_pages_uptodate'] = (all(p.get('PG_uptodate') is True for p in out['pages'])
                                    if out['tree_complete'] and out['pages'] else None)
+        out['complete_file_bytes'] = out['complete_observed_bytes'] and out['all_pages_uptodate'] is True
         return out
 
 
