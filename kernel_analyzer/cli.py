@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import traceback
 
+from .common.limits import CODE_LIMITS, PEEK_LIMITS, add_limits
 from .common.capture import DumpCase, EvidenceError, require, sha256_file
 from .common.provenance import source_hashes
 
@@ -33,6 +34,7 @@ def main(argv=None):
     parser.add_argument('--no-contents', action='store_true', help='관계 분석의 내용 읽기만 생략')
     parser.add_argument('--max-mapped-file-bytes', type=int, default=256*1024**2)
     parser.add_argument('--max-mapped-bytes', type=int, default=2*1024**3)
+    add_limits(parser, dict(CODE_LIMITS, **PEEK_LIMITS))
     args = parser.parse_args(argv)
     if args.mode in ('relations','all','peek','forensics') and not (args.pid or args.manifest):
         parser.error(f'{args.mode}에는 --pid 또는 --manifest가 필요합니다.')
@@ -145,7 +147,7 @@ def main(argv=None):
                             pid_dir.mkdir(parents=True, exist_ok=True)
                             checks_to_run = (('peek', run_peek, True),) if mode == 'peek' else (
                                 ('code', run_code, True),
-                                ('memfd', run_memfd, False),
+                                ('memfd', run_memfd, True),
                                 ('isolation', run_isolation, False),
                                 ('peek', run_peek, True),
                             )
@@ -155,9 +157,18 @@ def main(argv=None):
                                 copts = ['-f', str(image), '-s', str(symbols), '-p', str(pid), '--output', str(cfile)]
                                 if takes_core:
                                     copts += core_opts
-                                rc = runner(copts)
+                                limits = CODE_LIMITS if cname == 'code' else PEEK_LIMITS if cname == 'peek' else {}
+                                for name in limits:
+                                    copts += ['--' + name.replace('_', '-'), str(getattr(args, name))]
+                                try:
+                                    rc = runner(copts)
+                                except Exception as exc:
+                                    traceback.print_exc()
+                                    rc = 1
+                                    envelope['errors'].append({'stage': cname, 'pid': pid,
+                                        'error': str(exc), 'error_type': type(exc).__name__})
                                 worst = max(worst, 1 if rc == 1 else (2 if rc == 2 else 0))
-                                pid_entry[cname] = str(cfile.relative_to(out))
+                                pid_entry[cname] = str(cfile.relative_to(out)) if cfile.is_file() else None
                             sub_results[str(pid)] = pid_entry
                         report = f'{mode}/summary.json'
                         save(out / report, {'mode': mode, 'pids': target_pids,

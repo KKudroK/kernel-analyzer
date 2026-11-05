@@ -1,5 +1,6 @@
 """Current kernel calls, arguments, stacks, waits and buffer links."""
 from __future__ import annotations
+import base64
 import gzip
 import lzma
 import json
@@ -201,7 +202,7 @@ def syscall_arguments(number, registers):
 
 # ---- Call symbol layout ----
 
-LAYOUT_VERSION = 6
+LAYOUT_VERSION = 10
 
 FIELDS = {
     'mm_struct': 'pgd',
@@ -225,7 +226,7 @@ FIELDS = {
     'ns_common': 'inum',
     'inactive_task_frame': 'ret_addr bp',
     'pt_regs': 'orig_ax ip sp cs di si dx r10 r8 r9',
-    'orc_entry': 'sp_offset bp_offset sp_reg bp_reg type signal',
+    'orc_entry': 'sp_offset bp_offset sp_reg bp_reg type end signal',
     'eventpoll': 'rbr.rb_root.rb_node rdllist ovflist file',
     'epitem': 'rbn rdllink ep ffd.fd ffd.file event.events event.data',
     'rb_node': 'rb_left rb_right',
@@ -248,6 +249,27 @@ SYMBOLS = ('key_serial_tree', 'pidfs_file_operations', 'pidfd_fops', 'bpf_map_fo
            '__stop_orc_unwind_ip', '__start_orc_unwind', '__stop_orc_unwind',
            '_stext', '_etext', 'eventpoll_fops', 'eventfd_fops', 'vmemmap_base')
 
+
+def stack_geometry(raw, layout):
+    symbols = raw['symbols']
+    init = symbols.get('init_stack', {})
+    desc = init.get('type', {})
+    size = None
+    if desc.get('kind') == 'array' and desc['subtype']['kind'] == 'base':
+        size = desc['count'] * raw['base_types'][desc['subtype']['name']]['size']
+    top = symbols.get('__top_init_kernel_stack')
+    if init and top:
+        return size, top['address'] - init['address'], 'isf_init_stack_and_top_symbol'
+    banner = base64.b64decode(symbols.get('linux_banner', {}).get('constant_data', '')).decode('utf-8', errors='replace')
+    known_legacy_boundaries = ('6.1.189-236.400.amzn2023.x86_64', '6.8.0-1067-aws')
+    if (any(banner.startswith('Linux version ' + release + ' ') for release in known_legacy_boundaries)
+            and size == 16384 and layout.sizes.get('pt_regs') == 168):
+        # Linux v6.1 x86-64 task_pt_regs(): stack + THREAD_SIZE -
+        # TOP_OF_KERNEL_STACK_PADDING (zero on x86-64) - sizeof(pt_regs).
+        # This older verified build exports no __top_init_kernel_stack symbol.
+        return size, size - 168, 'exact_vendor_x86_64_task_pt_regs_definition'
+    return size, None, 'unavailable_stack_boundary'
+
 class ActivityLayout:
     @staticmethod
     def load(path, cache, compiler):
@@ -261,15 +283,7 @@ class ActivityLayout:
             raw = json.load(stream)
         layout = compiler.compile(raw, FIELDS, SYMBOLS)
         symbols = raw['symbols']
-        init = symbols.get('init_stack', {})
-        desc = init.get('type', {})
-        stack_size = None
-        if desc.get('kind') == 'array':
-            element = desc['subtype']
-            if element['kind'] == 'base':
-                stack_size = desc['count'] * raw['base_types'][element['name']]['size']
-        regs_offset = (symbols['__top_init_kernel_stack']['address'] - init['address']
-                       if init and '__top_init_kernel_stack' in symbols else None)
+        stack_size, regs_offset, boundary_basis = stack_geometry(raw, layout)
         # Only core text names; module/unregistered dynamic code is not unwound.
         lo, hi = symbols.get('_stext', {}).get('address', 0), symbols.get('_etext', {}).get('address', 0)
         names = {}
@@ -279,13 +293,64 @@ class ActivityLayout:
                 old = names.get(address)
                 if old is None or name.startswith('__x64_sys_') or (old.startswith('__') and not name.startswith('__')):
                     names[address] = name
-        layout.data.update(stack_size=stack_size, regs_offset=regs_offset,
+        layout.data.update(stack_size=stack_size, regs_offset=regs_offset, stack_boundary_basis=boundary_basis,
                            text_names=sorted(names.items()), syscall_user_layouts=compile_user_layouts(raw))
+        banner = base64.b64decode(symbols.get('linux_banner', {}).get('constant_data', '')).decode('utf-8', errors='replace')
+        # This exact vendor configuration enables FRAME_POINTER and disables
+        # ORC. Do not infer an unwinder from an incomplete ISF's missing symbols.
+        fp_profiles = {
+            '7.0.0-1014-aws': '5b62bbad5d3b8defbf86f42bcd5851b1ea7305928346263eecc1b975ab07f04d',
+            '6.8.0-1067-aws': '1b1832a69b9a45c7738be53baad9e6e27792582d5e684b1c3dfe47b8bf1b2737',
+        }
+        release = next((release for release in fp_profiles if banner.startswith('Linux version ' + release + ' ')), None)
+        if release:
+            layout.data['stack_unwinder'] = {
+                'method': 'frame_pointer', 'basis': 'exact_vendor_config_review',
+                'config_sha256': fp_profiles[release],
+            }
         cache.put('activity_isf', key, layout.data)
         return layout, False
 
 
 # ---- Kernel call stack ----
+
+def orc_entry_format(layout):
+    if layout.sizes.get('orc_entry') != 6:
+        raise AnalysisError('Unsupported ORC entry size')
+    for name, offset in (('sp_offset', 0), ('bp_offset', 2)):
+        field = layout.field('orc_entry', name)
+        if (field['offset'], field['size']) != (offset, 2):
+            raise AnalysisError('Unsupported ORC offset layout')
+    def shape(name):
+        field = layout.field('orc_entry', name)
+        return field['offset'], field.get('bit_position'), field.get('bit_length')
+    if shape('sp_reg') != (4, 0, 4) or shape('bp_reg') != (4, 4, 4):
+        raise AnalysisError('Unsupported ORC register bit layout')
+    if shape('type') == (5, 0, 2) and shape('end') == (5, 2, 1):
+        return 'legacy_type2_end'
+    if shape('type') == (5, 0, 3) and shape('signal') == (5, 3, 1):
+        return 'type3_signal'
+    raise AnalysisError('Unsupported ORC type/end/signal layout')
+
+
+def decode_orc_entry(raw, format_name):
+    if len(raw) != 6:
+        raise AnalysisError('Truncated ORC entry')
+    spoff, bpoff, regs, flags = struct.unpack('<hhBB', raw)
+    if format_name == 'legacy_type2_end':
+        # Linux 6.1 include/linux/objtool.h: CALL=0, REGS=1, PARTIAL=2.
+        # Their meaning differs from modern ORC's UNDEFINED=0, END=1, CALL=2.
+        kind = flags & 3
+        if kind == 3:
+            raise AnalysisError('Unsupported legacy ORC type')
+        kind += 2
+        end, signal = bool(flags & 4), kind != 2
+    elif format_name == 'type3_signal':
+        kind, end, signal = flags & 7, (flags & 7) in (0, 1), bool(flags & 8)
+    else:
+        raise AnalysisError('Unreviewed ORC entry format')
+    return spoff, bpoff, regs & 15, regs >> 4, kind, end, signal
+
 
 class KernelUnwinder:
     def __init__(self, reader, layout, fields, max_nodes=4096):
@@ -293,6 +358,7 @@ class KernelUnwinder:
         self.max_nodes = max_nodes
         self.val, self.symbol = fields.value, fields.symbol
         self.orc, self.orc_error = None, None
+        self.orc_format = None
         self.names = layout.data.get('text_names', [])
         self.name_addresses = [entry[0] + reader.base.slide for entry in self.names]
 
@@ -316,11 +382,7 @@ class KernelUnwinder:
             count, remainder = divmod(end - begin, 4)
             if remainder or not 0 < count <= 2_000_000 or self.l.sizes.get('orc_entry') != 6:
                 raise AnalysisError('Unsupported/invalid ORC table shape')
-            # Supported x86 packed format is checked against the supplied ISF.
-            for name, offset, position, length in [('sp_reg', 4, 0, 4), ('bp_reg', 4, 4, 4), ('type', 5, 0, 3)]:
-                f = self.l.field('orc_entry', name)
-                if (f['offset'], f.get('bit_position'), f.get('bit_length')) != (offset, position, length):
-                    raise AnalysisError('Unsupported ORC bit layout')
+            self.orc_format = orc_entry_format(self.l)
             data = self.blob(begin, count * 4)
             ips = [begin + i * 4 + x[0] for i, x in enumerate(struct.iter_unpack('<i', data))]
             if any(a > b for a, b in zip(ips, ips[1:])):
@@ -334,6 +396,8 @@ class KernelUnwinder:
             raise
 
     def unwind(self, task, frames):
+        if self.l.data.get('stack_unwinder', {}).get('method') == 'frame_pointer':
+            return self.unwind_frame_pointer(task, frames)
         self.load_orc()
         stack_size, regs_offset = self.l.data.get('stack_size'), self.l.data.get('regs_offset')
         if not stack_size or stack_size > 1024 * 1024 or regs_offset is None:
@@ -352,7 +416,7 @@ class KernelUnwinder:
         ip = word(saved + self.l.off('inactive_task_frame', 'ret_addr'))
         bp = word(saved + self.l.off('inactive_task_frame', 'bp'))
         sp, seen, signal = saved + size, set(), False
-        for _ in range(min(64, self.max_nodes)):
+        for _ in range(min(stack_size // 8, self.max_nodes)):
             if (ip, sp) in seen or not stack <= sp < stack + stack_size:
                 raise AnalysisError('ORC cycle or SP outside task stack')
             seen.add((ip, sp))
@@ -366,9 +430,9 @@ class KernelUnwinder:
             index = bisect.bisect_right(ips, ip if signal else ip - 1) - 1
             if index < 0:
                 raise AnalysisError('No ORC entry')
-            spoff, bpoff, regs, flags = struct.unpack_from('<hhBB', entries, index * 6)
-            spreg, bpreg, kind = regs & 15, regs >> 4, flags & 7
-            if kind in (0, 1):
+            spoff, bpoff, spreg, bpreg, kind, end, next_signal = decode_orc_entry(
+                entries[index * 6:index * 6 + 6], self.orc_format)
+            if end:
                 return None, 'end_of_kernel_stack'
             if spreg == 5:
                 cfa = sp + spoff
@@ -399,8 +463,63 @@ class KernelUnwinder:
                 raise AnalysisError(f'Unsupported ORC BP register {bpreg}')
             if cfa <= sp:
                 raise AnalysisError('Non-increasing ORC stack')
-            ip, sp, signal = next_ip, cfa, bool(flags & 8)
+            ip, sp, signal = next_ip, cfa, next_signal
         raise AnalysisError('ORC frame limit')
+
+    def unwind_frame_pointer(self, task, frames):
+        """Walk reviewed x86-64 task-stack frames; reject IRQ/module transitions.
+
+        Linux arch/x86/kernel/unwind_frame.c and asm/switch_to.h define the
+        inactive frame, increasing BP chain and final task_pt_regs boundary.
+        Only a chain reaching that boundary may supply syscall registers.
+        """
+        size, offset = self.l.data.get('stack_size'), self.l.data.get('regs_offset')
+        regs_size = self.l.sizes.get('pt_regs', 0)
+        if not size or size > 1024 * 1024 or offset is None or not regs_size or not 0 <= offset <= size - regs_size:
+            raise AnalysisError('ISF does not describe task stack/register boundary')
+        stack = self.val(task, 'task_struct', 'stack')
+        saved = self.val(task, 'task_struct', 'thread.sp')
+        inactive_size = self.l.sizes.get('inactive_task_frame', 0)
+        if not stack or not inactive_size or not stack <= saved <= stack + offset - inactive_size:
+            raise AnalysisError('Saved SP outside task stack')
+        bp_off = self.l.off('inactive_task_frame', 'bp')
+        if self.l.off('inactive_task_frame', 'ret_addr') != bp_off + 8 or bp_off + 16 > inactive_size:
+            raise AnalysisError('Unsupported inactive frame header')
+        regs = stack + offset
+        def word(at):
+            if at % 8 or not stack <= at <= regs - 8:
+                raise AnalysisError('Frame-pointer read leaves task stack')
+            return self.r.uint(at)
+        def user_regs():
+            values = {n: self.val(regs, 'pt_regs', n) for n in
+                      ('orig_ax', 'ip', 'sp', 'cs', 'di', 'si', 'dx', 'r10', 'r8', 'r9')}
+            if values['cs'] != 0x33:
+                raise AnalysisError('Not a supported x86-64 user register frame')
+            return values, 'full_user_register_frame'
+        bp, seen = saved + bp_off, set()
+        for _ in range(min(size // 16, self.max_nodes)):
+            if bp in seen or bp % 8 or not stack <= bp <= regs - 16:
+                raise AnalysisError('Frame-pointer cycle or frame outside task stack')
+            seen.add(bp)
+            ip = word(bp + 8)
+            label = self.name(ip)
+            if not ip or label is None:
+                raise AnalysisError('Outside supported core text (module/dynamic/IRQ unwind unsupported)')
+            frames.append({'ip': hex(ip), 'sp': hex(bp + 16), 'bp': hex(bp),
+                           'function': label, 'unwinder': 'frame_pointer'})
+            last = regs - 16
+            if bp == last or (bp == last - 8 and ip == word(last + 8)) or (
+                    bp == last - 24 and word(bp) == word(bp + 16) and ip == word(bp + 32)):
+                return user_regs()
+            next_bp = word(bp)
+            if next_bp & 1:
+                if next_bp & ~1 != regs or regs < bp + 16:
+                    raise AnalysisError('Unsupported encoded register/IRQ frame')
+                return user_regs()
+            if next_bp < bp + 16:
+                raise AnalysisError('Non-increasing frame-pointer stack')
+            bp = next_bp
+        raise AnalysisError('Frame-pointer frame limit')
 
 
 # ---- Resource progress and waits ----
@@ -920,6 +1039,7 @@ class Activity:
 
     def thread(self, task, tid):
         out = {'tid': tid, 'task_address': hex(task), 'kernel_frames': [],
+               'unwinder': self.l.data.get('stack_unwinder', {'method': 'orc'}),
                **self.thread_identity(task, tid)}
         self.stats['threads'] += 1
         try:
@@ -936,6 +1056,11 @@ class Activity:
                 return out
             values, stop = self.unwind(task, out['kernel_frames'])
             out.update(status='read', unwind_stop=stop)
+            if out['unwinder']['method'] == 'orc':
+                out['unwinder'] = {'method': 'orc', 'entry_format': self.unwinder.orc_format,
+                                  'basis': 'input_isf_exact_bit_layout'}
+            out['unwinder'] = {**out['unwinder'],
+                              'stack_boundary_basis': self.l.data.get('stack_boundary_basis', 'unavailable')}
             if values is None:
                 out['syscall_status'] = 'no_full_user_register_frame'
                 return out
@@ -1023,6 +1148,16 @@ class Activity:
                 activity['threads'].append(self.thread(task, tid))
         except AnalysisError as exc:
             activity['errors'].append(str(exc))
+        self.populate_resources(process)
+        if (activity['errors'] or any(t['status'] in ('partial', 'unavailable') or t.get('identity_errors') for t in activity['threads']) or
+                any(e.get('kernel_data', {}).get('status') in ('partial', 'unavailable')
+                    for group in ('files', 'network', 'ipc') for e in process[group])):
+            activity['status'] = 'partial'
+        activity['threads'].sort(key=lambda t: t['tid'])
+        self.seconds += time.perf_counter() - started
+
+    def populate_resources(self, process):
+        """Enrich newly selected resources without walking thread stacks twice."""
         for group in ('files', 'ipc', 'network'):
             for entry in process[group]:
                 if group != 'network':
@@ -1037,12 +1172,6 @@ class Activity:
                         else:
                             sock['kernel_data'] = {'status': 'unsupported',
                                 'reason': 'Payload/progress decoding supports TCP, pipe and eventfd in this version'}
-        if (activity['errors'] or any(t['status'] in ('partial', 'unavailable') or t.get('identity_errors') for t in activity['threads']) or
-                any(e.get('kernel_data', {}).get('status') in ('partial', 'unavailable')
-                    for group in ('files', 'network', 'ipc') for e in process[group])):
-            activity['status'] = 'partial'
-        activity['threads'].sort(key=lambda t: t['tid'])
-        self.seconds += time.perf_counter() - started
 
 
 if __name__ == '__main__':

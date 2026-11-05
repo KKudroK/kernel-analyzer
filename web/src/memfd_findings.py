@@ -14,7 +14,7 @@ def execution_proofs(process, mapped, function):
         return []
     start,end=int(function['virtual_start'],16),int(function['virtual_end'],16)
     proofs=[]
-    for thread in process.get('threads',[]):
+    for thread in process.get('threads') or []:
         regs=thread.get('saved_registers',{})
         ip,cs=regs.get('ip'),regs.get('cs')
         if thread.get('syscall_status')!='verified_saved_context' or thread.get('syscall_abi')!='x86_64' or not isinstance(ip,int) or not isinstance(cs,int) or cs&3!=3:
@@ -46,7 +46,9 @@ def add_memfd_findings(nodes, processes, context, detail_pid):
             pid=mapped['pid']
             if pid not in nodes or mapped['task_address']!=nodes[pid]['task_address']:
                 continue
-            if known.get(pid,{}).get('task_address')!=mapped['task_address'] or known.get(pid,{}).get('mm_address')!=mapped['mm_address']:
+            known_process=known.get(pid,{})
+            known_mms={space.get('mm_address') for space in known_process.get('thread_address_spaces',[])} | {known_process.get('mm_address')}
+            if known_process.get('task_address')!=mapped['task_address'] or mapped['mm_address'] not in known_mms:
                 continue
             spaces=[s for s in processes[pid].get('address_spaces',[]) if s.get('mm_address')==mapped['mm_address']]
             if not any(m['start']==mapped['start'] and m['end']==mapped['end'] for s in spaces for m in s.get('mappings',[])):

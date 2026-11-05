@@ -154,61 +154,83 @@ def walk_vmas(reader, layout, read_value, report_error, max_nodes, mm, meta):
     todo, seen, found = [(root, 0, bool(root & 2), 0, (1 << 64) - 1)], set(), []
     while todo:
         entry, depth, is_node, node_min, node_max = todo.pop()
-        if not entry:
-            continue
-        if entry in seen or depth > 31 or len(seen) >= max_nodes:
-            raise AnalysisError('Maple tree cycle/depth/node limit')
-        seen.add(entry)
-        if not is_node:
-            if entry < PAGE:
-                raise AnalysisError('Reserved Maple tree value in VMA slot')
-            if read_value(entry, 'vm_area_struct', 'vm_mm') != mm:
-                raise AnalysisError('VMA mm backlink mismatch')
-            start, end, flags, file, pgoff = (read_value(entry, 'vm_area_struct', n)
-                for n in ('vm_start', 'vm_end', 'vm_flags', 'vm_file', 'vm_pgoff'))
-            if start >= end or start % PAGE or end % PAGE:
-                raise AnalysisError('Invalid VMA interval')
-            found.append({'address': entry, 'start': start, 'end': end,
-                          'flags': flags, 'file': file, 'file_page_offset': pgoff})
-            continue
-        node, kind = entry & ~255, (entry >> 3) & 15
-        if read_value(node, 'maple_node', 'parent') & ~255 == node:
-            raise AnalysisError('Retired Maple node')
-        if kind == 0:
-            member = 'slot'
-            count = layout.field('maple_node', member)['size'] // 8
-        elif kind in (1, 2):
-            member = 'mr64.slot'
-            maximum = layout.field('maple_node', member)['size'] // 8
-            last_pivot = node + layout.off('maple_node', 'mr64.pivot') + (maximum - 2) * 8
-            last = reader.uint(last_pivot)
-            count = maple_range_slot_count(maximum, last, node_max,
-                read_value(node, 'maple_node', 'mr64.meta.end') if not last else 0)
-            if not 0 < count <= maximum:
-                raise AnalysisError('Maple range slot count invalid')
-        elif kind == 3:
-            member = 'ma64.slot'
-            count = read_value(node, 'maple_node', 'ma64.meta.end') + 1
-            if not 0 < count <= layout.field('maple_node', member)['size'] // 8:
-                raise AnalysisError('Maple allocation slot count invalid')
-        else:
-            raise AnalysisError('Unsupported Maple node type')
-        data = reader.read(node + layout.off('maple_node', member), count * 8)
-        pivots = (struct.unpack('<' + 'Q' * (count - 1), reader.read(node + layout.off('maple_node',
-                   'ma64.pivot' if kind == 3 else 'mr64.pivot'), (count - 1) * 8)) if kind else ())
-        lower = node_min
-        for i, (value,) in enumerate(struct.iter_unpack('<Q', data)):
-            upper = pivots[i] if i < len(pivots) else node_max
-            if upper < lower or upper > node_max:
-                raise AnalysisError('Invalid Maple pivot interval')
-            if value:
-                todo.append((value, depth + 1, kind >= 2, lower, upper))
-            lower = upper + 1
+        if len(seen) >= max_nodes:
+            report_error('vma_limit', 'Maple node limit reached; retained verified VMAs', meta)
+            break
+        try:
+            if not entry:
+                continue
+            if entry in seen or depth > 31 or len(seen) >= max_nodes:
+                raise AnalysisError('Maple tree cycle/depth/node limit')
+            seen.add(entry)
+            if not is_node:
+                if entry < PAGE:
+                    raise AnalysisError('Reserved Maple tree value in VMA slot')
+                if read_value(entry, 'vm_area_struct', 'vm_mm') != mm:
+                    raise AnalysisError('VMA mm backlink mismatch')
+                start, end, flags, file, pgoff = (read_value(entry, 'vm_area_struct', n)
+                    for n in ('vm_start', 'vm_end', 'vm_flags', 'vm_file', 'vm_pgoff'))
+                if start >= end or start % PAGE or end % PAGE:
+                    raise AnalysisError('Invalid VMA interval')
+                found.append({'address': entry, 'start': start, 'end': end,
+                              'flags': flags, 'file': file, 'file_page_offset': pgoff})
+                continue
+            node, kind = entry & ~255, (entry >> 3) & 15
+            if read_value(node, 'maple_node', 'parent') & ~255 == node:
+                raise AnalysisError('Retired Maple node')
+            if kind == 0:
+                member = 'slot'
+                count = layout.field('maple_node', member)['size'] // 8
+            elif kind in (1, 2):
+                member = 'mr64.slot'
+                maximum = layout.field('maple_node', member)['size'] // 8
+                last_pivot = node + layout.off('maple_node', 'mr64.pivot') + (maximum - 2) * 8
+                last = reader.uint(last_pivot)
+                count = maple_range_slot_count(maximum, last, node_max,
+                    read_value(node, 'maple_node', 'mr64.meta.end') if not last else 0)
+                if not 0 < count <= maximum:
+                    raise AnalysisError('Maple range slot count invalid')
+            elif kind == 3:
+                member = 'ma64.slot'
+                count = read_value(node, 'maple_node', 'ma64.meta.end') + 1
+                if not 0 < count <= layout.field('maple_node', member)['size'] // 8:
+                    raise AnalysisError('Maple allocation slot count invalid')
+            else:
+                raise AnalysisError('Unsupported Maple node type')
+            data = reader.read(node + layout.off('maple_node', member), count * 8)
+            pivots = (struct.unpack('<' + 'Q' * (count - 1), reader.read(node + layout.off('maple_node',
+                       'ma64.pivot' if kind == 3 else 'mr64.pivot'), (count - 1) * 8)) if kind else ())
+            lower = node_min
+            for i, (value,) in enumerate(struct.iter_unpack('<Q', data)):
+                upper = pivots[i] if i < len(pivots) else node_max
+                if upper < lower or upper > node_max:
+                    raise AnalysisError('Invalid Maple pivot interval')
+                if value:
+                    todo.append((value, depth + 1, kind >= 2, lower, upper))
+                lower = upper + 1
+        except AnalysisError as error:
+            report_error('vma_branch', str(error), {**meta, 'entry': hex(entry)})
     found.sort(key=lambda v: v['start'])
-    if any(a['end'] > b['start'] for a, b in zip(found, found[1:])):
-        raise AnalysisError('Overlapping VMA intervals')
-    if layout.has('mm_struct', 'map_count') and read_value(mm, 'mm_struct', 'map_count') != len(found):
-        report_error('vma_count', 'Maple VMA count differs from mm.map_count', meta)
+    conflicting = set()
+    component = []
+    component_end = 0
+    for vma in found:
+        if component and vma['start'] >= component_end:
+            if len(component) > 1:
+                conflicting.update(component)
+            component = []
+        component.append(vma['address'])
+        component_end = max(component_end, vma['end'])
+    if len(component) > 1:
+        conflicting.update(component)
+    if conflicting:
+        report_error('vma_overlap', 'Conflicting VMA intervals excluded; unrelated VMAs retained', meta)
+        found = [vma for vma in found if vma['address'] not in conflicting]
+    try:
+        if layout.has('mm_struct', 'map_count') and read_value(mm, 'mm_struct', 'map_count') != len(found):
+            report_error('vma_count', 'Maple VMA count differs from mm.map_count', meta)
+    except AnalysisError as error:
+        report_error('vma_count', str(error), meta)
     return found
 
 
@@ -230,7 +252,7 @@ class MapleTree:
         self.r = reader
         self.l = layout
 
-    def walk(self, mt_addr: int, limit: int = 65536):
+    def walk(self, mt_addr: int, limit: int = 65536, report_error=None):
         root_off = self.l.off('mm_struct', 'mm_mt.ma_root') - self.l.off('mm_struct', 'mm_mt')
         root = self.r.uint(mt_addr + root_off, 8)
         todo = [(root, 0, bool(root & 2), 0, (1 << 64) - 1)]
@@ -238,62 +260,73 @@ class MapleTree:
         items = []
         while todo:
             entry, depth, is_node, node_min, node_max = todo.pop()
-            if not entry:
-                continue
-            if entry in seen or depth > 31 or len(seen) >= limit:
-                raise AnalysisError('Maple tree cycle/depth/node limit')
-            seen.add(entry)
-            if not is_node:
-                if entry < PAGE:
-                    raise AnalysisError('Reserved Maple tree value in VMA slot')
-                items.append((node_min, node_max, entry))
-                continue
-            node, kind = entry & ~255, (entry >> 3) & 15
-            if self.r.value(node, 'maple_node', 'parent') & ~255 == node:
-                raise AnalysisError('Retired Maple node')
-            if kind == 0:
-                member = 'slot'
-                count = self.l.field('maple_node', member)['size'] // 8
-            elif kind in (1, 2):
-                member = 'mr64.slot'
-                maximum = self.l.field('maple_node', member)['size'] // 8
-                last_pivot = node + self.l.off('maple_node', 'mr64.pivot') + (maximum - 2) * 8
-                last = self.r.uint(last_pivot)
-                count = maple_range_slot_count(
-                    maximum,
-                    last,
-                    node_max,
-                    self.r.value(node, 'maple_node', 'mr64.meta.end') if not last else 0,
+            if len(seen) >= limit:
+                error = AnalysisError('Maple tree node limit')
+                if report_error is None:
+                    raise error
+                report_error(error, entry)
+                break
+            try:
+                if not entry:
+                    continue
+                if entry in seen or depth > 31 or len(seen) >= limit:
+                    raise AnalysisError('Maple tree cycle/depth/node limit')
+                seen.add(entry)
+                if not is_node:
+                    if entry < PAGE:
+                        raise AnalysisError('Reserved Maple tree value in VMA slot')
+                    items.append((node_min, node_max, entry))
+                    continue
+                node, kind = entry & ~255, (entry >> 3) & 15
+                if self.r.value(node, 'maple_node', 'parent') & ~255 == node:
+                    raise AnalysisError('Retired Maple node')
+                if kind == 0:
+                    member = 'slot'
+                    count = self.l.field('maple_node', member)['size'] // 8
+                elif kind in (1, 2):
+                    member = 'mr64.slot'
+                    maximum = self.l.field('maple_node', member)['size'] // 8
+                    last_pivot = node + self.l.off('maple_node', 'mr64.pivot') + (maximum - 2) * 8
+                    last = self.r.uint(last_pivot)
+                    count = maple_range_slot_count(
+                        maximum,
+                        last,
+                        node_max,
+                        self.r.value(node, 'maple_node', 'mr64.meta.end') if not last else 0,
+                    )
+                    if not 0 < count <= maximum:
+                        raise AnalysisError('Maple range slot count invalid')
+                elif kind == 3:
+                    member = 'ma64.slot'
+                    count = self.r.value(node, 'maple_node', 'ma64.meta.end') + 1
+                    if not 0 < count <= self.l.field('maple_node', member)['size'] // 8:
+                        raise AnalysisError('Maple allocation slot count invalid')
+                else:
+                    raise AnalysisError('Unsupported Maple node type')
+                data = self.r.read(node + self.l.off('maple_node', member), count * 8)
+                pivots = (
+                    struct.unpack(
+                        '<' + 'Q' * (count - 1),
+                        self.r.read(
+                            node + self.l.off('maple_node', 'ma64.pivot' if kind == 3 else 'mr64.pivot'),
+                            (count - 1) * 8,
+                        ),
+                    )
+                    if kind
+                    else ()
                 )
-                if not 0 < count <= maximum:
-                    raise AnalysisError('Maple range slot count invalid')
-            elif kind == 3:
-                member = 'ma64.slot'
-                count = self.r.value(node, 'maple_node', 'ma64.meta.end') + 1
-                if not 0 < count <= self.l.field('maple_node', member)['size'] // 8:
-                    raise AnalysisError('Maple allocation slot count invalid')
-            else:
-                raise AnalysisError('Unsupported Maple node type')
-            data = self.r.read(node + self.l.off('maple_node', member), count * 8)
-            pivots = (
-                struct.unpack(
-                    '<' + 'Q' * (count - 1),
-                    self.r.read(
-                        node + self.l.off('maple_node', 'ma64.pivot' if kind == 3 else 'mr64.pivot'),
-                        (count - 1) * 8,
-                    ),
-                )
-                if kind
-                else ()
-            )
-            lower = node_min
-            for i, (value,) in enumerate(struct.iter_unpack('<Q', data)):
-                upper = pivots[i] if i < len(pivots) else node_max
-                if upper < lower or upper > node_max:
-                    raise AnalysisError('Invalid Maple pivot interval')
-                if value:
-                    todo.append((value, depth + 1, kind >= 2, lower, upper))
-                lower = upper + 1
+                lower = node_min
+                for i, (value,) in enumerate(struct.iter_unpack('<Q', data)):
+                    upper = pivots[i] if i < len(pivots) else node_max
+                    if upper < lower or upper > node_max:
+                        raise AnalysisError('Invalid Maple pivot interval')
+                    if value:
+                        todo.append((value, depth + 1, kind >= 2, lower, upper))
+                    lower = upper + 1
+            except AnalysisError as error:
+                if report_error is None:
+                    raise
+                report_error(error, entry)
         items.sort(key=lambda item: item[0])
         yield from items
 

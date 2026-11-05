@@ -29,10 +29,12 @@ def trusted_checks(result, process):
     return valid
 
 
-def region_permission(process, address):
+def region_permission(process, address, mm_address=None):
     point = int(address, 16)
-    for space in process.get('address_spaces', []):
-        for mapping in space.get('mappings', []):
+    for space in process.get('address_spaces') or []:
+        if mm_address is not None and space.get('mm_address') != mm_address:
+            continue
+        for mapping in space.get('mappings') or []:
             if int(mapping['start'], 16) <= point < int(mapping['end'], 16):
                 perms = mapping.get('permissions', {})
                 return ''.join(letter if perms.get(name) else '-' for name, letter in
@@ -127,7 +129,8 @@ def build_investigation(relations, results, context, image=None, detail_pid=None
                 if comparison.get('status') in ('different_from_captured_cache', 'different') and comparison.get('changed_bytes', 0) > 0:
                     item = {**copy.deepcopy(page), 'file_path': region.get('file_path'),
                             'vma_start': region.get('vma_start'), 'vma_end': region.get('vma_end'),
-                            'permissions': region_permission(process, page['virtual_address'])}
+                            'mm_address': region.get('mm_address', code_data.get('mm_address')),
+                            'permissions': region_permission(process, page['virtual_address'], region.get('mm_address', code_data.get('mm_address')))}
                     if detail_pid == pid and image:
                         item['byte_context'] = page_context(image, page)
                     node['code_pages'].append(item)
@@ -242,18 +245,20 @@ def build_investigation(relations, results, context, image=None, detail_pid=None
     edges = []
     context_trusted = context.get('post_analysis_hash_verified') is True
     if context_trusted:
-        actual_mms = {p['pid']: p.get('mm_address') for p in context.get('processes', [])
+        actual_mms = {p['pid']: {p.get('mm_address')} | {space.get('mm_address') for space in p.get('thread_address_spaces', [])}
+                      for p in context.get('processes', [])
                       if p['pid'] in nodes and p.get('task_address') == nodes[p['pid']]['task_address']}
         for access in context.get('memory_access', []):
             source = access.get('source_pid')
             if source not in nodes or access.get('operations_symbol') != 'proc_mem_operations':
                 continue
-            if access.get('source_task_address') != nodes[source]['task_address']:
+            source_tasks = {nodes[source]['task_address']} | {thread.get('task_address') for thread in processes[source].get('threads', [])}
+            if access.get('source_task_address') not in source_tasks:
                 continue
             for target in access.get('target_pids', []):
                 if target not in nodes or target == source:
                     continue
-                if access.get('target_mm_address') != actual_mms.get(target):
+                if not access.get('target_mm_address') or access['target_mm_address'] not in actual_mms.get(target, set()):
                     continue
                 known_mms = {s.get('mm_address') for s in processes[target].get('address_spaces', [])}
                 if access.get('target_mm_address') not in known_mms:
@@ -261,7 +266,9 @@ def build_investigation(relations, results, context, image=None, detail_pid=None
                 edge = {**access, 'source': source, 'target': target,
                         'kind': 'process_memory_fd', 'label': f"쓰기 가능한 메모리 FD {access['fd']}" if access.get('writable') else f"메모리 읽기 FD {access['fd']}"}
                 edges.append(edge)
-                if not access.get('writable') or not nodes[target]['code_pages']:
+                changed_in_mm = [page for page in nodes[target]['code_pages']
+                                 if page.get('mm_address') == access.get('target_mm_address')]
+                if not access.get('writable') or not changed_in_mm:
                     continue
                 code = next(f for f in nodes[target]['findings'] if f['kind'] == 'code_change')
                 code.update(title='코드 인젝션 의심',

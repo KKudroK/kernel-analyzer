@@ -21,7 +21,7 @@ LIMITATIONS = [
     'FD-owned IPv4/IPv6 TCP/UDP and AF_UNIX queues; no netlink, conntrack, eBPF maps, backlog or NIC queues in this command.',
     'Socket endpoints are not per-datagram peers; unconnected UDP may have an unset remote endpoint.',
     'Raw skb bytes can contain protocol headers or ciphertext; text-like bytes do not prove an application protocol.',
-    'TCP output is the readable contiguous receive-queue suffix from copied_seq, not a full connection transcript.',
+    'TCP output preserves verified sequence ranges relative to copied_seq; gaps stay separate. It is not a full connection transcript.',
     'Socket queue stage alone does not decrypt TLS; see evidence.json for TLS findings. No independent Kubernetes Pod attribution.',
     'Page fragments require x86-64 vmemmap and 4 KiB pages; NET_IOV-backed fragments are unsupported.',
     'Missing bytes are never zero-filled. A readable skb prefix is exported separately from a complete buffer.',
@@ -54,7 +54,7 @@ def load_selected_isf(backend):
     return backend.isf
 
 
-def discover_pids(backend, limit):
+def discover_pids(backend, limit, task_index=None):
     result, errors = [], []
     try:
         for task in backend.iter_tasks(limit):
@@ -62,6 +62,8 @@ def discover_pids(backend, limit):
                 pid, tgid = int(task.pid), int(task.tgid)
                 if pid == tgid and pid > 0:
                     result.append(pid)
+                    if task_index is not None:
+                        task_index[pid] = task
             except backend.errors as exc:
                 errors.append(str(exc))
     except backend.errors as exc:
@@ -70,28 +72,7 @@ def discover_pids(backend, limit):
 
 
 def process_threads(backend, leader, limit):
-    """Follow the same signal.thread_head route as Pod-scoped collection."""
-    yield leader
-    signal = int(leader.signal)
-    require(signal != 0, 'Process leader has no signal_struct')
-    head = backend.norm(signal + backend.kernel.get_type('signal_struct').relative_child_offset('thread_head'))
-    offset = backend.kernel.get_type('task_struct').relative_child_offset('thread_node')
-    current = int(backend.obj('list_head', head).next)
-    previous, seen = head, set()
-    while backend.norm(current) != head:
-        require(current != 0 and backend.norm(current) not in seen and len(seen) < limit,
-                'Thread list cycle, null link or limit')
-        seen.add(backend.norm(current))
-        link = backend.obj('list_head', current)
-        require(backend.norm(int(link.prev)) == previous, 'Thread list backlink mismatch')
-        thread = backend.obj('task_struct', current - offset)
-        require(int(thread.tgid) == int(leader.pid) and int(thread.pid) > 0,
-                'Thread PID/TGID mismatch')
-        if backend.norm(thread.vol.offset) != backend.norm(leader.vol.offset):
-            yield thread
-        previous, current = backend.norm(current), int(link.next)
-    require(backend.norm(int(backend.obj('list_head', head).prev)) == previous,
-            'Thread list closing backlink mismatch')
+    yield from backend.iter_threads(leader, limit)
 
 
 def validate_paths(case, symbols, output, cache):
@@ -116,14 +97,14 @@ def plaintext_index(records, buffers, unverified_references=None):
                                               'remote_ip', 'remote_port')}})
     results = []
     for key, row in buffers.items():
-        payload = row.get('payload', {})
-        if 'text_file' in payload:
-            results.append({'skb': key, **payload, 'skb_status': row.get('status'),
-                            'socket_references': references.get(key, []),
-                            'unverified_queue_references': (unverified_references or {}).get(key, []),
-                            'classification': ('Decoded text candidate; socket ownership unverified'
-                                               if key not in references else
-                                               'Decoded text candidate; encoding may be ambiguous; protocol not inferred')})
+        for payload in row.get('payload_ranges', []) or [row.get('payload', {})]:
+            if 'text_file' in payload:
+                results.append({'skb': key, **payload, 'skb_status': row.get('status'),
+                                'socket_references': references.get(key, []),
+                                'unverified_queue_references': (unverified_references or {}).get(key, []),
+                                'classification': ('Decoded text candidate; socket ownership unverified'
+                                                   if key not in references else
+                                                   'Decoded text candidate; encoding may be ambiguous; protocol not inferred')})
     return results
 
 
@@ -143,11 +124,13 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
         probe = FragmentInspector(backend, isf, args.output, args.max_buffer_bytes,
                                   args.max_total_bytes, args.max_buffers)
         probe.text_encoding = args.encoding
-        pids, discovery_errors = discover_pids(backend, args.max_tasks) if not args.pid else (sorted(set(args.pid)), [])
+        task_index = {}
+        discovered, discovery_errors = discover_pids(backend, args.max_tasks, task_index)
+        pids = sorted(set(args.pid)) if args.pid else discovered
         candidates, processes = {}, []
         for index, pid in enumerate(pids):
             try:
-                leader = backend.find_process(pid, args.max_tasks)
+                leader = task_index.get(pid)
                 require(leader is not None, f'Process leader {pid} absent from task list')
                 for thread in process_threads(backend, leader, args.max_tasks):
                     backend.issues = []
@@ -180,6 +163,16 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
             if data:
                 probe.buffers[key]['payload'] = export_bytes(args.output,
                     Path('payloads') / ('skb-' + key[2:] + '.bin'), data, args.encoding)
+        for key, parts in probe.payload_parts.items():
+            exported = []
+            for part in parts:
+                if part['offset'] == 0 and key in probe.payloads:
+                    item = probe.buffers[key].get('payload', {})
+                else:
+                    item = export_bytes(args.output, Path('payloads') /
+                        f"skb-{key[2:]}-offset-{part['offset']}.bin", part['data'], args.encoding)
+                exported.append(dict(item, offset=part['offset']))
+            probe.buffers[key]['payload_ranges'] = exported
         texts = plaintext_index(records, probe.buffers, probe.unverified_references)
         save_json(args.output / 'plaintext.json', texts)
         with (args.output / 'plaintext.txt').open('x', encoding='utf-8', newline='\n') as stream:
@@ -221,7 +214,7 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
                    'unique_skb_count': len(probe.buffers),
                    'skb_status_counts': dict(Counter(r['status'] for r in probe.buffers.values())),
                    'nonempty_payload_count': sum(bool(data) for data in probe.payloads.values()),
-                   'unique_skb_payload_bytes': sum(map(len, probe.payloads.values())),
+                    'unique_skb_payload_bytes': sum(len(p['data']) for parts in probe.payload_parts.values() for p in parts),
                    'text_like_payload_count': sum('text_file' in r.get('payload', {}) for r in probe.buffers.values()),
                    'text_encoding_counts': dict(Counter(item['decoding']['encoding'] for item in texts)),
                    'hangul_text_candidates': sum(item['decoding'].get('hangul_characters', 0) > 0 for item in texts),

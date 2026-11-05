@@ -21,11 +21,21 @@ from kernel_analyzer.common.vma_records import list_process_maps
 def validate_reference(backend, requested, cache):
     pid, kind = requested["host_pid"], requested["kind"]
     require(type(pid) is int and pid > 0 and kind in ("fd", "vma"), "Invalid process reference selector")
+    tid = requested.get('tid', pid)
+    require(type(tid) is int and tid > 0, 'Invalid thread selector')
+    require(kind == 'fd' or tid == pid, 'Thread-specific selector currently supports FD references')
     require(requested.get("task_address"), "Task address is required in addition to PID")
-    key = (pid, kind)
+    key = (pid, kind) if tid == pid else (pid, kind, tid)
     if key not in cache:
         backend.issues = []
-        cache[key] = list_process_fds(backend, pid) if kind == "fd" else list_process_maps(backend, pid)
+        if kind == 'fd' and tid != pid:
+            leader = backend.find_process(pid, 200000)
+            require(leader is not None, 'Process leader not reachable')
+            matches = [thread for thread in backend.iter_threads(leader, 4096) if int(thread.pid) == tid]
+            require(len(matches) == 1, 'Requested thread is not uniquely reachable in the process')
+            cache[key] = list_process_fds(backend, pid, task=matches[0])
+        else:
+            cache[key] = list_process_fds(backend, pid) if kind == "fd" else list_process_maps(backend, pid)
     report = cache[key]
     process = report.get("process")
     require(process and normalized_address(process["task_address"]) == normalized_address(requested["task_address"]),
@@ -54,8 +64,8 @@ def validate_reference(backend, requested, cache):
     require(identity["inode_number"] is not None and identity["superblock_address"] is not None,
             "Inode identity metadata is unavailable")
     return {"file_identity": identity, "task_address": normalized_address(process["task_address"]),
-            "host_pid": pid, "host_tgid": pid, "comm": process.get("comm"), "kind": kind, **location,
-            "file_address": row["file"].get("file_address"), "link_confidence": "same_dump_reference_verified",
+            "host_pid": pid, "host_tgid": pid, "tid": tid, "comm": process.get("comm"), "kind": kind, **location,
+            "file_address": normalized_address(row["file"].get("file_address")), "link_confidence": "same_dump_reference_verified",
             "reference_chain": chain, "evidence": {"process": process, "reference": row,
                 "task_fields": task_proof,
                 "table": report.get("table"), "decoder_issues": report.get("issues", [])},

@@ -80,19 +80,35 @@ class CoreProcessEntry:
     manifest_path: Path | None = None
     captured_runs: list[tuple[int, int]] | None = None
     expected_segments: list[tuple[int, int, int]] | None = None
+    capture_status: str | None = None
+    coverage_complete: bool | None = None
+    expected_sha256: str | None = None
+    _hash_stat: tuple | None = field(default=None, init=False, repr=False)
     _sha256: str | None = field(default=None, init=False, repr=False)
     _parsed: ParsedCore | None = field(default=None, init=False, repr=False)
 
     def sha256(self) -> str:
+        stat = self.core_path.stat()
+        signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if self._hash_stat is not None and signature != self._hash_stat:
+            raise CoreFormatError('Core changed after identity validation')
         if self._sha256 is None:
             digest = hashlib.sha256()
             with self.core_path.open('rb') as stream:
                 while chunk := stream.read(1024 * 1024):
                     digest.update(chunk)
-            self._sha256 = digest.hexdigest()
+            after = self.core_path.stat()
+            if signature != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise CoreFormatError('Core changed while hashing')
+            observed = digest.hexdigest()
+            if self.expected_sha256 is not None and observed != self.expected_sha256:
+                raise CoreFormatError('Core SHA-256 does not match PodDump capture manifest')
+            self._sha256, self._hash_stat = observed, signature
         return self._sha256
 
     def open_core(self) -> ParsedCore:
+        if self.expected_sha256 is not None or self._hash_stat is not None:
+            self.sha256()
         if self._parsed is None:
             self._parsed = ParsedCore(self.core_path, self.captured_runs, self.expected_segments)
         return self._parsed
@@ -105,6 +121,8 @@ class CoreProcessEntry:
             'source': 'poddump_core',
             'core_path': str(self.core_path.resolve()),
             'core_sha256': self.sha256(),
+            'capture_hash_verified': self.expected_sha256 is not None,
+            'capture_relationship': 'same process identity; separate capture times, exec generation not established',
             'manifest_path': str(self.manifest_path.resolve()) if self.manifest_path else None,
             'pid': self.pid,
             'starttime_ticks': self.starttime_ticks,
@@ -115,6 +133,8 @@ class CoreProcessEntry:
             'end_ns': self.end_ns,
             'kernel_to_core_start_delta_ns': delta_ns,
             'non_atomic_with_kernel_dump': True,
+            'capture_status': self.capture_status,
+            'coverage_complete': self.coverage_complete,
         }
 
 
@@ -141,7 +161,9 @@ class ParsedCore:
         self.auxv: dict[int, int] = {}
         self.prpsinfo: dict[str, Any] | None = None
         self.thread_ids: list[int] = []
+        self.ambiguous_thread_ids: set[int] = set()
         self.threads: list[dict[str, Any]] = []
+        self.note_issues: list[dict[str, Any]] = []
         self._parse_headers()
 
     def _parse_headers(self) -> None:
@@ -177,8 +199,11 @@ class ParsedCore:
                             filesz=p_filesz,
                             flags=p_flags,
                         ))
-                elif p_type == PT_NOTE and 0 < p_filesz <= 4 * 1024 * 1024 and p_offset + p_filesz <= self.file_size:
-                    notes_to_parse.append((p_offset, p_filesz))
+                elif p_type == PT_NOTE and p_filesz:
+                    if p_offset + p_filesz <= self.file_size:
+                        notes_to_parse.append((p_offset, p_filesz))
+                    else:
+                        self.note_issues.append({'offset': p_offset, 'reason': 'note_segment_outside_file'})
             self.segments.sort(key=lambda seg: (seg.vaddr, seg.end_vaddr))
             if self.expected_segments is not None:
                 observed = [(seg.vaddr, seg.vaddr + seg.filesz, seg.file_offset)
@@ -186,8 +211,30 @@ class ParsedCore:
                 if observed != sorted(self.expected_segments):
                     raise CoreFormatError('PodDump captured runs disagree with Core PT_LOAD offsets')
             for n_off, n_sz in notes_to_parse:
-                stream.seek(n_off)
-                self._parse_notes(stream.read(n_sz))
+                self._read_note_segment(stream, n_off, n_sz)
+
+    def _read_note_segment(self, stream, offset, size):
+        # Large XSAVE notes must not hide later threads' CPU registers.
+        cursor, end = offset, offset + size
+        while cursor + NOTE_HDR.size <= end:
+            stream.seek(cursor)
+            header = stream.read(NOTE_HDR.size)
+            namesz, descsz, kind = NOTE_HDR.unpack(header)
+            name_aligned, desc_aligned = (namesz + 3) & ~3, (descsz + 3) & ~3
+            next_note = cursor + NOTE_HDR.size + name_aligned + desc_aligned
+            if next_note > end:
+                self.note_issues.append({'offset': cursor, 'reason': 'truncated_note'})
+                return
+            if kind in (NT_AUXV, NT_PRSTATUS, NT_PRPSINFO) and namesz <= 256:
+                name = stream.read(name_aligned)
+                if descsz <= 1024 * 1024:
+                    self._parse_notes(header + name + stream.read(desc_aligned))
+                else:
+                    self.note_issues.append({'offset': cursor, 'type': kind,
+                        'bytes': descsz, 'reason': 'individual_note_limit', 'limit': 1024 * 1024})
+            cursor = next_note
+        if cursor != end:
+            self.note_issues.append({'offset': cursor, 'reason': 'trailing_note_bytes'})
 
     def _parse_notes(self, data: bytes) -> None:
         pos = 0
@@ -205,6 +252,10 @@ class ParsedCore:
             pos += desc_aligned
             if name != b'CORE':
                 continue
+            minimum = {NT_AUXV: 16, NT_PRSTATUS: 336, NT_PRPSINFO: 136}.get(n_type)
+            if minimum and descsz < minimum:
+                self.note_issues.append({'type': n_type, 'bytes': descsz, 'reason': 'short_known_note'})
+                continue
             if n_type == NT_AUXV and descsz >= 16:
                 for off in range(0, descsz - (descsz % 16), 16):
                     a_type, a_val = struct.unpack_from('<QQ', desc, off)
@@ -214,6 +265,15 @@ class ParsedCore:
             elif n_type == NT_PRSTATUS and descsz >= 336:
                 # Linux x86_64 elf_prstatus: pr_pid at offset 32 (i32), pr_reg at offset 112 (27 * u64)
                 pr_pid = struct.unpack_from('<i', desc, 32)[0]
+                if pr_pid <= 0:
+                    self.note_issues.append({'reason': 'invalid_thread_id', 'tid': pr_pid})
+                    continue
+                if pr_pid in self.thread_ids or pr_pid in self.ambiguous_thread_ids:
+                    self.ambiguous_thread_ids.add(pr_pid)
+                    self.thread_ids = [tid for tid in self.thread_ids if tid != pr_pid]
+                    self.threads = [thread for thread in self.threads if thread['tid'] != pr_pid]
+                    self.note_issues.append({'reason': 'duplicate_thread_registers', 'tid': pr_pid})
+                    continue
                 if pr_pid > 0 and pr_pid not in self.thread_ids:
                     self.thread_ids.append(pr_pid)
                 reg_names = (
@@ -237,6 +297,8 @@ class ParsedCore:
             'prpsinfo': self.prpsinfo,
             'thread_ids': list(self.thread_ids),
             'threads': list(self.threads),
+            'issues': list(self.note_issues),
+            'ambiguous_thread_ids': sorted(self.ambiguous_thread_ids),
         }
 
     def _is_in_captured_runs(self, va: int, length: int) -> bool:
@@ -452,7 +514,9 @@ class CoreIndex:
             'end_ns': raw.get('end_ns'),
         })
         for row in rows:
-            if current_schema and row.get('status') != 'complete':
+            if current_schema and row.get('status') not in ('complete', 'partial'):
+                self.issues.append({'manifest': str(manifest_path), 'status': row.get('status'),
+                                    'error': 'Core row is not a completed durable collection'})
                 continue
             identity = row.get('identity') if isinstance(row.get('identity'), dict) else row
             pid = identity.get('pid') or identity.get('host_pid') or row.get('host_pid') or row.get('pid')
@@ -461,7 +525,7 @@ class CoreIndex:
             starttime = identity.get('starttime', identity.get('starttime_ticks'))
             if type(starttime) is not int or starttime < 0:
                 starttime = None
-            core_rel = row.get('file') or row.get('core_path') or row.get('core_file')
+            core_rel = row.get('file') or row.get('partial_file') or row.get('core_path') or row.get('core_file')
             if isinstance(core_rel, str) and core_rel:
                 core_path = (manifest_dir / core_rel).resolve()
             elif starttime is not None:
@@ -476,7 +540,15 @@ class CoreIndex:
                 continue
             details = row.get('details') if isinstance(row.get('details'), dict) else {}
             coverage = details.get('coverage') if isinstance(details.get('coverage'), dict) else {}
-            if current_schema and coverage.get('complete') is not True:
+            partial = current_schema and row.get('status') == 'partial'
+            if partial and (coverage.get('complete') is not False
+                            or type(details.get('durable_ns')) is not int
+                            or type(details.get('partial_retained_ns')) is not int
+                            or not coverage.get('captured_runs')):
+                self.issues.append({'manifest': str(manifest_path), 'pid': pid,
+                                    'error': 'Partial Core needs durable retention and a nonempty captured run ledger'})
+                continue
+            if current_schema and not partial and coverage.get('complete') is not True:
                 self.issues.append({'manifest': str(manifest_path), 'pid': pid,
                                     'error': 'Core row lacks complete captured coverage'})
                 continue
@@ -508,12 +580,22 @@ class CoreIndex:
                 container_id=identity.get('container_id') or row.get('container_id'),
                 cgroup=identity.get('cgroup') or row.get('cgroup'),
                 executable=details.get('executable'),
+                expected_sha256=details.get('core_sha256'),
                 begin_ns=row.get('begin_ns', raw.get('begin_ns')),
                 end_ns=row.get('end_ns', raw.get('end_ns')),
                 manifest_path=manifest_path.resolve(),
                 captured_runs=runs,
                 expected_segments=expected_segments,
+                capture_status=row.get('status'),
+                coverage_complete=coverage.get('complete'),
             )
+            if partial:
+                try:
+                    entry.open_core()
+                except (CoreFormatError, OSError) as exc:
+                    self.issues.append({'manifest': str(manifest_path), 'pid': pid,
+                                        'error': f'Invalid partial Core or captured run ledger: {exc}'})
+                    continue
             self.by_pid.setdefault(pid, []).append(entry)
 
     def add_core_file(self, core_path: Path) -> None:

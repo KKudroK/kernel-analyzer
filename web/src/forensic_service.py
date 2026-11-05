@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+from functools import lru_cache
 import sys
 import threading
 import time
@@ -30,6 +31,17 @@ def sha256(path):
     return value.hexdigest()
 
 
+@lru_cache(maxsize=512)
+def _cached_digest(path, fingerprint):
+    return sha256(Path(path))
+
+
+def cached_sha256(path):
+    stat = Path(path).stat()
+    return _cached_digest(str(Path(path).resolve()), (stat.st_dev, stat.st_ino, stat.st_size,
+        stat.st_mtime_ns, stat.st_ctime_ns))
+
+
 class ForensicService:
     def __init__(self, analyzer_root, symbols, storage):
         self.analyzer_root = Path(analyzer_root)
@@ -43,7 +55,7 @@ class ForensicService:
         with self.guard:
             result.update(fields)
 
-    def sources(self):
+    def sources(self, verify=False):
         package = self.analyzer_root / 'kernel_analyzer'
         paths = sorted([
             package / '__init__.py',
@@ -56,7 +68,7 @@ class ForensicService:
                 if path.is_file() and path.suffix in ('.py', '.json')
             ),
         ])
-        return {str(path.relative_to(self.analyzer_root)): sha256(path) for path in paths if path.is_file()}
+        return {str(path.relative_to(self.analyzer_root)): (sha256(path) if verify else cached_sha256(path)) for path in paths if path.is_file()}
 
     def _discover_core_dirs(self, case: Path, record: dict) -> list[str]:
         candidates = []
@@ -112,7 +124,7 @@ class ForensicService:
             'core_dirs': core_dirs,
             'core_inputs': self.core_inputs(core_dirs),
             'sources': self.sources(),
-            'symbols_sha256': sha256(self.symbols),
+            'symbols_sha256': cached_sha256(self.symbols),
         }
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         return key, dump, identity
@@ -134,7 +146,9 @@ class ForensicService:
     def start(self, record, pid):
         key, dump, identity = self.identity(record, pid)
         existing = self.status(record, pid)
-        if existing['status'] in ['running', 'finished']:
+        if existing['status'] == 'running' or (existing['status'] == 'finished' and
+                all(item.get('status') == 'complete' for item in existing.get('checks', {}).values())
+                and set(existing.get('checks', {})) == set(CHECKS)):
             return existing
         if not self.lock.acquire(blocking=False):
             raise ValueError('다른 심층 검사가 실행 중입니다. 완료 후 다시 눌러 주세요.')
@@ -168,7 +182,7 @@ class ForensicService:
                     '-p', str(identity['pid']),
                     '--json',
                 ]
-                if kind in ('code', 'peek'):
+                if kind in ('code', 'peek', 'memfd'):
                     for core_dir in identity.get('core_dirs', []):
                         command.extend(['--core-dir', core_dir])
                 try:
@@ -190,7 +204,7 @@ class ForensicService:
                 with self.guard:
                     result['checks'][kind] = item
             self.update(result, stage='분석 후 입력·소스 확인')
-            if (sha256(dump) != identity['expected_sha256'] or self.sources() != identity['sources']
+            if (sha256(dump) != identity['expected_sha256'] or self.sources(verify=True) != identity['sources']
                     or sha256(self.symbols) != identity['symbols_sha256']
                     or sha256(dump.parent / 'manifest.json') != identity['manifest_sha256']
                     or self.core_inputs(identity['core_dirs']) != identity['core_inputs']
@@ -200,6 +214,8 @@ class ForensicService:
                 result,
                 status='finished',
                 stage='검사 종료',
+                analysis_status='complete' if all(item['status'] == 'complete' for item in result['checks'].values()) else 'partial',
+                retry_available=any(item['status'] != 'complete' for item in result['checks'].values()),
                 identity=identity,
                 core_sha256=core_hashes,
                 post_analysis_hash_verified=True,

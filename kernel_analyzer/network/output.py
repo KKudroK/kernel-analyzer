@@ -23,10 +23,11 @@ LABELS = {'decrypted': '복호화 성공', 'plaintext': '평문 후보', 'cipher
 
 def make_item(identifier, kind, title, data, file, sources, **extra):
     transport = extra.pop('transport', None)
+    udp_payload_only = extra.pop('udp_payload_only', False)
     return {'id': identifier, 'kind': kind, 'title': title, 'bytes': len(data),
             'sha256': digest(data), 'file': file, 'view': text_view(data),
             'http': http_messages(data),
-            'applications': application_observations(data, transport),
+            'applications': application_observations(data, transport, udp_payload_only=udp_payload_only),
             'sources': sources, **extra}
 
 
@@ -65,6 +66,30 @@ def build_evidence(probe, report, args):
                                        data, file, [source], socket=socket['sock_address'],
                                        transport='TCP',
                                        interpretation='수신 큐에서 재구성한 연속 구간입니다. 전체 통신 기록은 아닙니다.'))
+    interpreted = set()
+    for socket in report['sockets']:
+        for view in socket.get('payload_views', []):
+            if 'payload_length' not in view:
+                continue
+            interpreted.add(view['skb'])
+            for part in view['ranges']:
+                data = (output / part['file']).read_bytes()
+                transport = socket.get('protocol_name')
+                framing_transport = transport if part['payload_offset'] == 0 else None
+                source = {'kind': 'queue_payload_range', 'socket': socket['sock_address'],
+                          'skb': view['skb'], 'queue': view['queue'],
+                          'payload_offset': part['payload_offset'], 'skb_offset': part['skb_offset'],
+                          'protocol_name': transport,
+                          'skipped_prefix_bytes': view['skipped_prefix_bytes'],
+                          'payload_length': view['payload_length'], 'window_status': view['status']}
+                recovery.source(data, source)
+                applications = application_observations(data, framing_transport, udp_payload_only=True)
+                if data and (decode_text(data[:8192])['status'] == 'decoded' or applications):
+                    items.append(make_item('plain-' + str(len(items)+1), 'plaintext',
+                        '큐에서 아직 읽지 않은 내용' if view['queue'] in ('sk_receive_queue', 'reader_queue') else '큐별로 확인한 내용',
+                        data, part['file'], [source], socket=socket['sock_address'], transport=framing_transport,
+                        udp_payload_only=True,
+                        interpretation='프로토콜별 헤더와 이미 읽은 앞부분을 구분한 구간입니다. 빠진 구간과 다른 메시지는 연결하지 않습니다.'))
     for skb, data in probe.payloads.items():
         unverified = probe.unverified_references.get(skb, [])
         source = {'kind': 'skb_payload', 'skb': skb, 'references': references[skb],
@@ -73,6 +98,8 @@ def build_evidence(probe, report, args):
                   'skb_status': probe.buffers[skb]['status'],
                   'payload_scope': probe.buffers[skb].get('payload_scope', 'complete_skb')}
         recovery.source(data, source)
+        if skb in interpreted:
+            continue
         # Preserve useful individual buffers even if queue traversal failed.
         transports = {next((socket.get('protocol_name') for socket in report['sockets']
                             if socket.get('sock_address') == ref.get('socket')), None)

@@ -253,9 +253,11 @@ function csvPreview(text){
   else if(c==='\n'&&!quoted){row.push(field.replace(/\r$/,''));rows.push(row);row=[];field='';}
   else field+=c;
  }
+ if(field.length||row.length){row.push(field.replace(/\r$/,''));rows.push(row);}
+ if(quoted)return null; // Show raw text when the preview ends inside a quoted field.
  if(rows.length<2)return null;
  const [header,...body]=rows;
- return `<table class="csv-table"><thead><tr><th class="row-number">#</th>${header.map(x=>`<th>${E(x)}</th>`).join('')}</tr></thead><tbody>${body.filter(x=>x.length===header.length).map((r,i)=>`<tr><td class="row-number">${i+1}</td>${r.map(x=>`<td class="${/^-?\d+(\.\d+)?$/.test(x)?'numeric':''}">${E(x)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+ return `<table class="csv-table"><thead><tr><th class="row-number">#</th>${header.map(x=>`<th>${E(x)}</th>`).join('')}</tr></thead><tbody>${body.map((r,i)=>`<tr><td class="row-number">${i+1}</td>${r.map(x=>`<td class="${/^-?\d+(\.\d+)?$/.test(x)?'numeric':''}">${E(x)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
 function renderContext(item,detail){
  const host=$('#reader-context');if(!host||host.dataset.key!==item.key)return;

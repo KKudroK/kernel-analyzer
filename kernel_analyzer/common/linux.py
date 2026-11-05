@@ -16,7 +16,8 @@ from kernel_analyzer.common.capture import DumpCase, EvidenceError, require, sha
 def file_mode_profile(banner: str) -> dict:
     """Select reviewed upstream f_mode constants using the captured kernel banner.
 
-    FMODE_BACKING moved from bit 25 to bit 24 in Linux 6.14. Bit 25
+    FMODE_BACKING moved from bit 25 to bit 24 in Linux 6.14 and was
+    backported to stable Linux 6.12.105. Bit 25
     subsequently means FMODE_NONOTIFY, so testing both bits is not valid.
     ISF structure layouts do not normally include these preprocessor macros.
     Vendor backports of the flag assignment require a separately reviewed profile.
@@ -27,6 +28,21 @@ def file_mode_profile(banner: str) -> dict:
                 "basis": "unreviewed_banner", "reference": None}
     release = match.group(1)
     version = (int(match.group(2)), int(match.group(3)))
+    if release == '6.1.189-236.400.amzn2023.x86_64':
+        return {'kernel_release': release, 'fmode_backing': 0,
+                'basis': 'exact_vendor_header_review_flag_absent',
+                'reference': 'kernel-devel-6.1.189-236.400.amzn2023/include/linux/fs.h; '
+                             'sha256 fc168a76ac63d6c26729a416b2f71a6cb7f2bf7fc62440176b427c1bf445a9f5'}
+    if release == "7.0.0-1014-aws":
+        return {"kernel_release": release, "fmode_backing": 1 << 24,
+                "basis": "exact_vendor_header_review",
+                "reference": "linux-aws-7.0-headers-7.0.0-1014/include/linux/fs.h:171; "
+                             "sha256 2eba02bd3e49190bb2d52f26635a42a3173a454f8910512965b28d8cbb114746"}
+    if release == '6.8.0-1067-aws':
+        return {'kernel_release': release, 'fmode_backing': 1 << 25,
+                'basis': 'exact_vendor_header_review',
+                'reference': 'linux-aws-headers-6.8.0-1067/include/linux/fs.h; '
+                             'sha256 bdf81b9765434413f89eb75de7cf7eb3a56a746dff01de2073c7062bfc058ac7'}
     if release in ("7.0.0-38-generic", "7.0.0-42-generic"):
         # Reviewed against the exact Ubuntu build's installed fs.h header.
         # This is an exact vendor build rule, not unreviewed Linux 7.x support.
@@ -39,11 +55,14 @@ def file_mode_profile(banner: str) -> dict:
     if not (6, 5) <= version <= (6, 18):
         return {"kernel_release": release, "fmode_backing": None,
                 "basis": "unreviewed_release", "reference": None}
-    modern = version >= (6, 14)
+    patch = re.match(r'6\.12\.(\d+)(?:\D|$)', release)
+    stable_backport = version == (6, 12) and patch is not None and int(patch.group(1)) >= 105
+    modern = version >= (6, 14) or stable_backport
     return {"kernel_release": release, "fmode_backing": 1 << (24 if modern else 25),
-            "basis": "upstream_version_rule",
-            "reference": "https://github.com/torvalds/linux/blob/"
-                         + ("v6.14" if modern else "v6.13") + "/include/linux/fs.h"}
+            "basis": "upstream_stable_backport_rule" if stable_backport else "upstream_version_rule",
+            "reference": ("https://github.com/gregkh/linux/blob/v6.12.105/include/linux/fs.h"
+                          if stable_backport else "https://github.com/torvalds/linux/blob/"
+                          + ("v6.14" if modern else "v6.13") + "/include/linux/fs.h")}
 
 
 
@@ -412,9 +431,10 @@ def find_kernel_roots(case, types, relocation, banner):
                 actual = int.from_bytes(layer.read(symbols['page_offset_base']['address'] + relocation, 8), 'little')
                 require(actual == direct, 'Direct-map base mismatch')
                 require(layer.translate(direct + root) == root, 'Direct-map page-table mismatch')
-                if 'pgtable_l5_enabled' in symbols:
-                    require(layer.read(symbols['pgtable_l5_enabled']['address'] + relocation, 4) == b'\0'*4,
-                            'Five-level page tables are unsupported')
+                for mode_symbol in ('pgtable_l5_enabled', '__pgtable_l5_enabled'):
+                    if mode_symbol in symbols:
+                        require(layer.read(symbols[mode_symbol]['address'] + relocation, 4) == b'\0'*4,
+                                'Five-level page tables are unsupported')
                 accepted.append((root, physical, root_name))
             except (EvidenceError, KeyError, AttributeError, ValueError):
                 pass
@@ -515,18 +535,52 @@ class LinuxBackend:
         init = self.init_task()
         member_offset = self.kernel.get_type("task_struct").relative_child_offset("tasks")
         head = self.norm(init.vol.offset + member_offset)
-        link = int(init.tasks.next)
-        seen, previous = set(), head
-        while self.norm(link) != head:
-            require(link != 0 and self.norm(link) not in seen, "Broken/cyclic task list")
-            require(len(seen) < limit, "Task traversal limit reached")
-            seen.add(self.norm(link))
-            task = self.obj("task_struct", link - member_offset)
-            require(self.norm(int(task.tasks.prev)) == previous, "Task list backlink mismatch")
-            yield task
-            previous = self.norm(link)
-            link = int(task.tasks.next)
-        require(self.norm(int(init.tasks.prev)) == previous, "Task list tail backlink mismatch")
+        seen = set()
+        for forward, backward in (('next', 'prev'), ('prev', 'next')):
+            previous, local = head, set()
+            try:
+                link = int(getattr(init.tasks, forward))
+                while self.norm(link) != head:
+                    require(link != 0 and self.norm(link) not in local, "Broken/cyclic task list")
+                    local.add(self.norm(link))
+                    require(self.norm(link) in seen or len(seen) < limit, "Task traversal limit reached")
+                    task = self.obj("task_struct", link - member_offset)
+                    require(self.norm(int(getattr(task.tasks, backward))) == previous,
+                            "Task list backlink mismatch")
+                    if self.norm(link) not in seen:
+                        seen.add(self.norm(link))
+                        yield task
+                    previous = self.norm(link)
+                    link = int(getattr(task.tasks, forward))
+                require(self.norm(int(getattr(init.tasks, backward))) == previous,
+                        "Task list tail backlink mismatch")
+                return
+            except self.errors as exc:
+                self.issue('task_list_' + forward, exc, previous)
+
+    def iter_threads(self, leader, limit):
+        """Follow the same signal.thread_head route as Pod-scoped collection."""
+        yield leader
+        signal = int(leader.signal)
+        require(signal != 0, 'Process leader has no signal_struct')
+        head = self.norm(signal + self.kernel.get_type('signal_struct').relative_child_offset('thread_head'))
+        offset = self.kernel.get_type('task_struct').relative_child_offset('thread_node')
+        current = int(self.obj('list_head', head).next)
+        previous, seen = head, set()
+        while self.norm(current) != head:
+            require(current != 0 and self.norm(current) not in seen and len(seen) < limit,
+                    'Thread list cycle, null link or limit')
+            seen.add(self.norm(current))
+            link = self.obj('list_head', current)
+            require(self.norm(int(link.prev)) == previous, 'Thread list backlink mismatch')
+            thread = self.obj('task_struct', current - offset)
+            require(int(thread.tgid) == int(leader.pid) and int(thread.pid) > 0,
+                    'Thread PID/TGID mismatch')
+            if self.norm(thread.vol.offset) != self.norm(leader.vol.offset):
+                yield thread
+            previous, current = self.norm(current), int(link.next)
+        require(self.norm(int(self.obj('list_head', head).prev)) == previous,
+                'Thread list closing backlink mismatch')
 
     def find_process(self, host_pid: int, limit: int):
         """Find a leader, retaining the checked prefix scope of the task list."""

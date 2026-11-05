@@ -39,8 +39,16 @@ def resolve_mapped_file(backend, task, pointer: int | None) -> dict:
               "inode": None, "device": None, "unlinked_inode": None, "errors": []}
     try:
         file = backend.obj("file", pointer)
+    except backend.errors as exc:
+        result['errors'].append({'field': 'file', 'detail': str(exc)})
+        return result
+    try:
         result["f_mode"] = hex(int(file.f_mode))
         result["f_mode_evidence"] = backend.evidence(file.f_mode)
+    except backend.errors as exc:
+        result['errors'].append({'field': 'f_mode', 'detail': str(exc)})
+    mapped_path, path_source = None, None
+    try:
         mapped_path, path_source = backend.mapped_path(file)
         result["path_source"] = path_source
         path_result = backend.resolve_path(task, mapped_path)
@@ -48,9 +56,16 @@ def resolve_mapped_file(backend, task, pointer: int | None) -> dict:
         result["path"] = path_result["path"]
         if path_result["status"] != "resolved":
             result["errors"].append({"field": "path", "detail": path_result.get("error", path_result["status"])})
-        dentry = backend.obj("dentry", int(mapped_path.dentry))
+    except backend.errors as exc:
+        result['errors'].append({'field': 'path', 'detail': str(exc)})
+    try:
+        needs_dentry = path_source == "backing_file.user_path" or not file.has_member("f_inode")
+        dentry = backend.obj("dentry", int(mapped_path.dentry)) if mapped_path is not None and needs_dentry else None
         inode_pointer = (int(dentry.d_inode) if path_source == "backing_file.user_path"
-                         else int(file.f_inode) if file.has_member("f_inode") else int(dentry.d_inode))
+                         else int(file.f_inode) if file.has_member("f_inode")
+                         else int(dentry.d_inode) if dentry is not None else 0)
+        result['inode_identity_source'] = ('logical_user_path' if path_source == 'backing_file.user_path'
+                                           else 'backing_file_inode' if path_source is None else 'file_inode')
         require(inode_pointer != 0, "NULL inode on a file-backed VMA")
         inode = backend.obj("inode", inode_pointer)
         result["inode_address"] = hex(inode_pointer)

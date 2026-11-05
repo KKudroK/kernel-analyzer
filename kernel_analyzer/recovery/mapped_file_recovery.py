@@ -23,7 +23,7 @@ from kernel_analyzer.common.file_identity import inspect_identity
 PAGE = 4096
 LIMITATIONS = [
     "Only process leaders reachable from init_task.tasks and their reachable VMAs are examined.",
-    "Exited/hidden processes, thread-only address spaces, unmapped page cache and stale buffers are outside this route.",
+    "Exited/hidden processes, unmapped page cache and stale buffers are outside this route.",
     "Four-level x86-64 paging only; only present PTEs with selected dump bytes are read. Swap is not reconstructed.",
     "Output represents mapped memory. Private COW changes and shared modifications may differ from the disk file.",
     "Different processes are kept separate. Conflicting overlaps are exported as variants, never silently overwritten.",
@@ -96,15 +96,25 @@ class PageWalker:
 
 def discover_tasks(backend, limit):
     tasks, issues, seen = [], [], set()
+    backend.recovery_mm_owners = {}
     try:
-        for task in backend.iter_tasks(limit):
-            seen.add(backend.norm(task.vol.offset))
+        for leader in backend.iter_tasks(limit):
+            seen.add(backend.norm(leader.vol.offset))
+            spaces = {}
             try:
-                pid, tgid = int(task.pid), int(task.tgid)
+                pid, tgid = int(leader.pid), int(leader.tgid)
                 require(pid == tgid and pid > 0, "Non-leader or invalid PID in task list")
-                tasks.append(task)
+                for task in backend.iter_threads(leader, limit):
+                    mm = int(task.mm)
+                    owner = {"host_tid": int(task.pid), "task_address": hex(task.vol.offset)}
+                    if mm not in spaces:
+                        spaces[mm] = task
+                        tasks.append(task)
+                        backend.recovery_mm_owners[backend.norm(task.vol.offset)] = []
+                    representative = spaces[mm]
+                    backend.recovery_mm_owners[backend.norm(representative.vol.offset)].append(owner)
             except backend.errors as exc:
-                issues.append({"task_address": hex(task.vol.offset), "error": str(exc)})
+                issues.append({"task_address": hex(leader.vol.offset), "error": str(exc)})
     except backend.errors as exc:
         issues.append({"stage": "task_list", "error": str(exc)})
     return tasks, issues, len(seen)
@@ -115,7 +125,8 @@ def inventory(backend, output, max_tasks, max_vmas):
     processes, files, vma_total = [], [], 0
     for index, task in enumerate(tasks):
         backend.issues = []
-        process = {"task_address": hex(task.vol.offset), "host_pid": int(task.pid),
+        process = {"task_address": hex(task.vol.offset), "host_pid": int(task.tgid), "host_tid": int(task.pid),
+                   "address_space_owners": backend.recovery_mm_owners.get(backend.norm(task.vol.offset), []),
                    "status": "partial", "evidence": {}, "maps": [], "issues": backend.issues}
         groups = {}
         try:
@@ -165,6 +176,7 @@ def inventory(backend, output, max_tasks, max_vmas):
                         if key not in groups:
                             groups[key] = {"host_pid": process["host_pid"], "task_address": process["task_address"],
                                 "mm_address": hex(mm_pointer), "comm": process["comm"],
+                                "address_space_owners": process["address_space_owners"],
                                 "inode_address": hex(key), "inode": file["inode"], "device": file["device"],
                                 "unlinked_inode": file.get("unlinked_inode"), "size": size, "paths": [],
                                 "page_table_root_physical": process["page_table_root_physical"], "mappings": []}
@@ -187,14 +199,14 @@ def inventory(backend, output, max_tasks, max_vmas):
             backend.issue("process", exc, task.vol.offset)
         relative = Path("processes") / f"task-{backend.norm(task.vol.offset):x}.json"
         save_json(output / relative, process)
-        processes.append({"host_pid": process["host_pid"], "comm": process.get("comm"),
+        processes.append({"host_pid": process["host_pid"], "host_tid": process["host_tid"], "comm": process.get("comm"),
             "status": process["status"], "map_count": process.get("map_count"),
             "maps_observed": len(process["maps"]), "report": relative.as_posix()})
         for group in groups.values():
             group["process_report"] = relative.as_posix()
             files.append(group)
         if index % 25 == 0:
-            print(f"Inventory: {index + 1}/{len(tasks)} process leaders, {vma_total} VMAs", flush=True)
+            print(f"Inventory: {index + 1}/{len(tasks)} distinct process address spaces, {vma_total} VMAs", flush=True)
     return processes, files, {"task_nodes": task_count, "vmas_observed": vma_total,
                              "task_walk_issues": issues, "task_walk_completed": not issues}
 

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -30,6 +30,8 @@ class TrafficKey:
     salt: bytes
     initial_iv: int
     initial_sequence: int
+    version: int = 0x303
+    current_sequence: int | None = None
 
 
 class TLSInspector:
@@ -100,7 +102,7 @@ class TLSInspector:
                     version = self.read('tls_crypto_info', at, 'version')
                     cipher = self.read('tls_crypto_info', at, 'cipher_type')
                     d.update(version=hex(version), cipher=cipher)
-                    if version != 0x303 or cipher not in (51, 52):
+                    if version not in (0x303, 0x304) or cipher not in (51, 52):
                         d['status'] = 'unsupported_version_or_cipher'
                         continue
                     kind = 'tls12_crypto_info_aes_gcm_' + ('128' if cipher == 51 else '256')
@@ -116,10 +118,29 @@ class TLSInspector:
                         d['status'] = 'key_present_rx_sequence_recovery_not_supported'
                         continue
                     identifier = socket['sock_address'] + '-tx'
+                    current_sequence = None
+                    if version == 0x304:
+                        # TLS 1.3 has no explicit record nonce. Read the live
+                        # sequence counter and independently cross-check its
+                        # unchanged base nonce against the installed key epoch.
+                        active = self.p.address('tls_context', ctx, 'tx')[0]
+                        active_iv = self.read('cipher_context', active, 'iv', array=True)
+                        active_seq = self.read('cipher_context', active, 'rec_seq', array=True)
+                        require(len(active_iv) >= 12 and active_iv[:12] == salt + iv,
+                                'TLS 1.3 active nonce differs from installed key epoch')
+                        require(len(active_seq) == 8, 'Invalid active TLS sequence layout')
+                        current_sequence = int.from_bytes(active_seq, 'big')
+                        require(current_sequence >= int.from_bytes(seq, 'big'),
+                                'TLS sequence wrapped or key epoch changed')
+                        d.update(current_sequence=current_sequence,
+                                 sequence_search='current_then_back_to_initial; global authentication budget')
                     d.update(status='usable_tx_key', key_id=identifier,
-                             sequence_method='linux_ktls_tx_initial_explicit_iv_relation_then_AEAD_verification')
+                             sequence_method=('linux_ktls_tx_initial_explicit_iv_relation_then_AEAD_verification'
+                                              if version == 0x303 else
+                                              'linux_ktls_tls13_base_nonce_xor_sequence_then_AEAD_verification'))
                     keys.append(TrafficKey(identifier, socket['sock_address'], key, salt,
-                                           int.from_bytes(iv, 'big'), int.from_bytes(seq, 'big')))
+                                           int.from_bytes(iv, 'big'), int.from_bytes(seq, 'big'),
+                                           version, current_sequence))
                 except Exception as exc:
                     d.update(status='unreadable', error=type(exc).__name__ + ': ' + str(exc))
         except Exception as exc:
@@ -247,11 +268,18 @@ class AESGCM:
 
     def decrypt(self, nonce, data, aad):
         require(isinstance(nonce, bytes) and len(nonce) == 12, 'Only a 96-bit GCM nonce is supported')
-        require(isinstance(data, bytes) and 16 <= len(data) <= 16400, 'Invalid TLS ciphertext/tag length')
+        require(isinstance(data, bytes) and 16 <= len(data) <= 16640, 'Invalid TLS ciphertext/tag length')
         require(isinstance(aad, bytes) and len(aad) <= 1024, 'Invalid/unbounded GCM AAD')
         ciphertext, tag = data[:-16], data[-16:]
         mask = self.block(nonce + b'\0\0\0\1')
-        expected = bytes(a ^ b for a, b in zip(mask, self.ghash(aad, ciphertext)))
+        # TLS 1.3 sequence trials share ciphertext/AAD. GHASH is independent
+        # of the nonce; cache one immutable record per key to avoid repeating
+        # a full payload hash for each authentication attempt.
+        auth_input = (data, aad)
+        if getattr(self, '_auth_input', None) != auth_input:
+            self._auth_input = auth_input
+            self._auth_hash = self.ghash(aad, ciphertext)
+        expected = bytes(a ^ b for a, b in zip(mask, self._auth_hash))
         if not hmac.compare_digest(tag, expected):
             raise InvalidTag('AES-GCM authentication failed')
         output = bytearray()
@@ -261,7 +289,38 @@ class AESGCM:
         return bytes(output)
 
 
-def decrypt_record(raw, state, aes=None):
+def record_sequences(raw, state):
+    if state.version == 0x304:
+        require(state.current_sequence is not None and
+                0 <= state.initial_sequence <= state.current_sequence <= MASK64,
+                'Missing/inconsistent TLS 1.3 sequence context')
+        # Include the current counter for an in-flight record in a non-atomic
+        # capture. Every candidate still needs its own successful AEAD tag.
+        yield from range(state.current_sequence, state.initial_sequence - 1, -1)
+    else:
+        require(len(raw) >= 29, 'Incomplete TLS 1.2 record')
+        yield (state.initial_sequence + int.from_bytes(raw[5:13], 'big') - state.initial_iv) & MASK64
+
+
+def tls13_content(inner):
+    end = len(inner)
+    while end and inner[end - 1] == 0:
+        end -= 1
+    require(end and inner[end - 1] in (20, 21, 22, 23), 'Invalid authenticated TLS 1.3 inner content type')
+    require(end - 1 <= 16384, 'TLS 1.3 application fragment exceeds record limit')
+    return inner[:end - 1], inner[end - 1], len(inner) - end
+
+
+def decrypt_record(raw, state, aes=None, sequence=None):
+    if state.version == 0x304:
+        require(len(raw) >= 22 and raw[:3] == b'\x17\x03\x03', 'Unsupported TLS 1.3 outer record')
+        size = int.from_bytes(raw[3:5], 'big')
+        require(size == len(raw) - 5 and 17 <= size <= 16640, 'Incomplete or invalid TLS 1.3 record')
+        require(type(sequence) is int and 0 <= sequence <= MASK64, 'TLS 1.3 record sequence required')
+        base_nonce = state.salt + state.initial_iv.to_bytes(8, 'big')
+        nonce = (int.from_bytes(base_nonce, 'big') ^ sequence).to_bytes(12, 'big')
+        inner = (aes or AESGCM(state.key)).decrypt(nonce, raw[5:], raw[:5])
+        return sequence, inner
     require(len(raw) >= 29 and raw[:3] in (b'\x14\x03\x03', b'\x15\x03\x03',
                                           b'\x16\x03\x03', b'\x17\x03\x03'), 'Unsupported record')
     size = int.from_bytes(raw[3:5], 'big')
@@ -366,16 +425,33 @@ class TLSRecovery:
         self.seen.add(sha)
         self.stats['unique_complete_tls_shaped_candidates'] += 1
         matched = False
-        if self.crypto_available and 29 <= len(raw) <= 16413:
+        if self.crypto_available and 22 <= len(raw) <= 16645:
+            trials = deque()
             for state in self.keys:
+                try:
+                    sequences = iter(record_sequences(raw, state))
+                    trials.append((state, next(sequences), sequences))
+                except StopIteration:
+                    continue
+                except EvidenceError:
+                    continue
+            while trials:
+                state, trial_sequence, sequences = trials.popleft()
                 if self.stats['authentication_attempts'] >= self.max_attempts:
                     self.stats['authentication_limit_reached'] = 1
                     break
                 self.stats['authentication_attempts'] += 1
                 try:
-                    sequence, plaintext = decrypt_record(raw, state, self.aes[state.identifier])
+                    sequence, plaintext = decrypt_record(raw, state, self.aes[state.identifier], trial_sequence)
+                    content_type, padding = raw[0], 0
+                    if state.version == 0x304:
+                        plaintext, content_type, padding = tls13_content(plaintext)
                 except self.invalid_tag:
                     self.stats['authentication_rejections'] += 1
+                    try:
+                        trials.append((state, next(sequences), sequences))
+                    except StopIteration:
+                        pass
                     continue
                 except Exception as exc:
                     self.issues.append(type(exc).__name__ + ': ' + str(exc))
@@ -389,7 +465,8 @@ class TLSRecovery:
                 (self.output / (stem + '.tls')).write_bytes(raw)
                 (self.output / (stem + '.plain')).write_bytes(plaintext)
                 row = {'key_id': state.identifier, 'key_socket': state.socket, 'direction': 'tx',
-                       'sequence': sequence, 'content_type': raw[0], 'authentication': 'passed',
+                       'sequence': sequence, 'content_type': content_type, 'authentication': 'passed',
+                       'tls_version': hex(state.version), 'inner_padding_bytes': padding,
                        'ciphertext_bytes': len(raw), 'plaintext_bytes': len(plaintext),
                        'ciphertext_sha256': sha, 'plaintext_sha256': digest(plaintext),
                        'ciphertext_file': stem + '.tls', 'plaintext_file': stem + '.plain',
@@ -441,13 +518,14 @@ class TLSRecovery:
     def result(self):
         rows = sorted(self.records.values(), key=lambda r: (r['key_id'], r['sequence'], r['ciphertext_sha256']))
         self.stats['candidate_details_omitted'] = max(0, self.stats['unverified_candidates'] - len(self.candidates))
-        return {'scope': 'TLS_1_2_software_kTLS_AES_GCM_TX_only',
+        return {'scope': 'TLS_1_2_and_1_3_software_kTLS_AES_GCM_TX_only',
                 'crypto_available': self.crypto_available, 'crypto_engine': 'stdlib_aes_gcm', 'usable_tx_keys': len(self.keys),
                 'authenticated_records': len(rows),
                 'authenticated_plaintext_bytes': sum(r['plaintext_bytes'] for r in rows),
                 'statistics': dict(self.stats), 'records': rows, 'candidates': list(self.candidates.values()),
                 'issues': self.issues,
-                'limits': ['RX sequence recovery, TLS 1.3, other ciphers and hardware offload are not implemented.',
+                'limits': ['RX sequence recovery, other ciphers and hardware offload are not implemented.',
+                           'TLS 1.3 tries the current key epoch from the observed current counter back to its initial sequence; keys take turns within the global authentication budget.',
                            'No successful authentication means no verified plaintext, not proof that no key exists.',
                            'Carving does not establish present kernel buffer ownership or a complete conversation.',
                            'Only complete retained records are attempted; missing memory is never zero-filled.',

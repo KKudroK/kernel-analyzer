@@ -7,6 +7,8 @@ Recovered paths are descriptive only; output names use kernel addresses.
 from __future__ import annotations
 from collections import Counter
 import hashlib
+import tempfile
+from contextlib import nullcontext
 import json
 import struct
 import time
@@ -15,6 +17,17 @@ from kernel_analyzer.common.capture import require, sha256_file
 from kernel_analyzer.common.file_identity import inspect_identity
 
 PAGE = 4096
+
+
+def bounded_spans(spans):
+    for span in spans:
+        if span['status'] != 'selected':
+            yield span
+            continue
+        for offset in range(0, span['bytes'], 1024 * 1024):
+            yield dict(span, bytes=min(1024 * 1024, span['bytes'] - offset),
+                       physical_address=hex(int(span['physical_address'], 16) + offset),
+                       file_offset=hex(int(span['file_offset'], 16) + offset))
 
 
 def gaps(size, intervals):
@@ -345,6 +358,11 @@ class Probe:
         return result
 
     def recover(self, row):
+        # Keep payload bytes on bounded disk scratch, not two growing RAM copies.
+        with tempfile.TemporaryFile(dir=self.output) as spool:
+            return self._recover(row, spool)
+
+    def _recover(self, row, spool):
         b = self.b
         record = dict(row, entry_counts=Counter(), exceptional_entries=[], folios=[], issues=[], extents=[])
         record["file_identity"] = row.get("file_identity") or inspect_identity(b, row["inode"])
@@ -398,7 +416,7 @@ class Probe:
                         continue
                     fr["status"] = "coverage_checked"
                     offset = start
-                    for span in spans:
+                    for span in bounded_spans(spans):
                         self.counters["bytes_" + span["status"]] += span["bytes"]
                         if span["status"] == "selected":
                             require(self.max_recovered_bytes is None or self.counters["recovered_bytes"] + span["bytes"] <= self.max_recovered_bytes, "Recovery byte bound")
@@ -407,7 +425,8 @@ class Probe:
                             direct_data = b.layer.read(self.direct + pa, span["bytes"], pad=False)
                             require(data == direct_data, "Direct-map/raw LiME payload mismatch")
                             # Record only verified bytes; omitted extents never become zeros.
-                            blocks.append((offset, data))
+                            blocks.append((offset, spool.tell(), len(data)))
+                            spool.write(data)
                             previous_spans.append({"file_offset": offset, "bytes": len(data),
                                                    "physical_address": span["physical_address"],
                                                    "dump_file_offset": span["file_offset"],
@@ -426,12 +445,12 @@ class Probe:
             record["issues"].append({"stage": "nrpages", "recorded": row["nrpages"], "observed": record["observed_pages"]})
         blocks.sort(key=lambda p: p[0])
         try:
-            missing = gaps(row["size"], [(s, s+len(d)) for s,d in blocks])
+            missing = gaps(row["size"], [(s, s+n) for s,_,n in blocks])
         except Exception as exc:
             record["issues"].append({"stage": "extents", "error": str(exc)})
             blocks, missing = [], [[0, row["size"]]] if row["size"] else []
         record["missing_file_ranges"] = missing
-        record["recovered_bytes"] = sum(len(d) for _,d in blocks)
+        record["recovered_bytes"] = sum(n for _,_,n in blocks)
         record["payload_provenance"] = previous_spans
         record["path_hint"] = self.path_hint(row)
         if blocks:
@@ -439,21 +458,31 @@ class Probe:
             if not self.scan_only:
                 folder.mkdir(parents=True)
             merged = []
-            for offset, data in blocks:
-                if merged and merged[-1][0] + len(merged[-1][1]) == offset:
-                    merged[-1][1].extend(data)
+            for offset, position, length in blocks:
+                if merged and merged[-1][0] + merged[-1][2] == offset:
+                    merged[-1][1].append((position, length))
+                    merged[-1][2] += length
                 else:
-                    merged.append((offset, bytearray(data)))
-            for offset, data in merged:
-                name = "complete.bin" if not missing and not record["issues"] else f"extent-{offset:016x}-{len(data):x}.bin"
+                    merged.append([offset, [(position, length)], length])
+            for offset, pieces, length in merged:
+                name = "complete.bin" if not missing and not record["issues"] else f"extent-{offset:016x}-{length:x}.bin"
                 dest = folder / name
-                digest = hashlib.sha256(data).hexdigest()
+                digest = hashlib.sha256()
+                with (nullcontext(None) if self.scan_only else dest.open("xb")) as out:
+                    for position, size in pieces:
+                        spool.seek(position)
+                        while size:
+                            data = spool.read(min(size, 1024 * 1024))
+                            require(bool(data), "Truncated recovery scratch")
+                            digest.update(data)
+                            if out is not None:
+                                out.write(data)
+                            size -= len(data)
+                checksum = digest.hexdigest()
                 if not self.scan_only:
-                    with dest.open("xb") as out:
-                        out.write(data)
-                    require(sha256_file(dest) == digest, "Export verification failed")
-                record["extents"].append({"file_offset": offset, "bytes": len(data), "sha256": digest,
-                                           "output": str(dest.relative_to(self.output)).replace("\\", "/")})
+                    require(sha256_file(dest) == checksum, "Export verification failed")
+                record["extents"].append({"file_offset": offset, "bytes": length, "sha256": checksum,
+                                           "output": dest.relative_to(self.output).as_posix()})
             record["status"] = "complete_observed_size" if not missing and not record["issues"] else "partial_content"
         else:
             record["status"] = "unresolved" if record["issues"] else "no_content_recovered"

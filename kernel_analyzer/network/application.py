@@ -225,7 +225,7 @@ def _dns_header(message, transport, payload_offset, declared_bytes=None):
             'available_message_bytes': len(message)}
 
 
-def dns_message(data, transport=None):
+def dns_message(data, transport=None, *, udp_payload_only=False):
     """Recognize a DNS question at a datagram or stream boundary only."""
     if transport not in ('UDP', 'TCP'):
         return None
@@ -241,7 +241,7 @@ def dns_message(data, transport=None):
                 row['status'] = 'partial_message'
         return row
     candidates = [(data, 0)]
-    if len(data) >= 20:
+    if not udp_payload_only and len(data) >= 20:
         source = int.from_bytes(data[:2], 'big')
         destination = int.from_bytes(data[2:4], 'big')
         udp_length = int.from_bytes(data[4:6], 'big')
@@ -297,11 +297,11 @@ def http2_frames(data, maximum=64):
             'limits': 'HPACK headers and gRPC messages are not decoded'}
 
 
-def application_observations(data, transport=None):
+def application_observations(data, transport=None, *, udp_payload_only=False):
     result = []
     if http_messages(data):
         result.append({'protocol': 'HTTP/1', 'status': 'framing_observed'})
-    dns = dns_message(data, transport)
+    dns = dns_message(data, transport, udp_payload_only=udp_payload_only)
     if dns:
         result.append(dns)
     if transport != 'UDP':

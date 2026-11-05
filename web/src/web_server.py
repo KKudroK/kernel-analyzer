@@ -6,6 +6,8 @@ import json
 import mimetypes
 from pathlib import Path
 import subprocess
+import os
+import tempfile
 import sys
 import threading
 import time
@@ -126,6 +128,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_file(self, path, content_type, download):
+        with path.open('rb') as stream:
+            length = os.fstat(stream.fileno()).st_size
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(length))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Content-Disposition', 'attachment; filename="' + download + '"')
+            self.end_headers()
+            remaining = length
+            while remaining:
+                block = stream.read(min(1024 * 1024, remaining))
+                if not block:
+                    raise OSError('Download source truncated')
+                self.wfile.write(block)
+                remaining -= len(block)
+
     def check_origin(self):
         host=self.headers.get('Host','')
         if host not in ('127.0.0.1:'+str(config['port']),'localhost:'+str(config['port'])):
@@ -173,13 +193,13 @@ class Handler(BaseHTTPRequestHandler):
             if url.path=='/api/artifact':
                 names={'result':'result.json','relations':'relations.json','network':'network/evidence.json','files':'files/report.json','links':'links.json'}
                 name=names[q['name']]; path=Path(jobs[job]['output'])/name
-                return self.send(path.read_bytes(),'application/json; charset=utf-8',download=Path(name).name)
+                return self.send_file(path,'application/json; charset=utf-8',Path(name).name)
             if url.path=='/api/payload':
                 item=next(x for x in model(job).net.get('items',[]) if x['id']==q['id'])
                 root=(Path(jobs[job]['output'])/'network').resolve()
                 path=(root/item['file']).resolve(strict=True)
                 if not path.is_relative_to(root): raise ValueError('Invalid result path')
-                return self.send(path.read_bytes(),'application/octet-stream',download=path.name)
+                return self.send_file(path,'application/octet-stream',path.name)
             if url.path.startswith('/api/'): return self.send({'error':'없는 API입니다.'},status=404)
             file=(static/('index.html' if url.path=='/' else url.path.lstrip('/'))).resolve()
             if not file.is_relative_to(static.resolve()) or not file.is_file(): return self.send({'error':'없는 파일입니다.'},status=404)
@@ -248,12 +268,21 @@ class Handler(BaseHTTPRequestHandler):
             bound=64*1024**3 if kind=='memory' else 128*1024**2
             if not 0<length<=bound: raise ValueError('파일 크기가 허용 범위를 벗어났습니다.')
             target=lab/'inputs'/parts[2]/names[kind]
-            with target.open('xb') as stream:
-                remaining=length
-                while remaining:
-                    block=self.rfile.read(min(1024*1024,remaining))
-                    if not block: raise ValueError('전송이 중간에 끝났습니다.')
-                    stream.write(block); remaining-=len(block)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.upload-', delete=False) as stream:
+                    temporary = Path(stream.name)
+                    remaining=length
+                    while remaining:
+                        block=self.rfile.read(min(1024*1024,remaining))
+                        if not block: raise ValueError('전송이 중간에 끝났습니다.')
+                        stream.write(block); remaining-=len(block)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(temporary, target)  # Exclusive publication; refuse existing files.
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             self.send({'name':target.name,'bytes':length})
         except (ValueError,OSError) as exc: self.send({'error':str(exc)},status=400)
 

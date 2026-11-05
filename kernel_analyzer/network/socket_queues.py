@@ -6,6 +6,7 @@ import re
 import struct
 
 from kernel_analyzer.common.capture import require
+from kernel_analyzer.common.socket_payload import tcp_window, udp_window, unix_window
 from kernel_analyzer.network.text import decode_text
 from kernel_analyzer.common.provenance import digest
 
@@ -108,7 +109,6 @@ class Inspector:
             last = self.field('sk_buff_head', address, 'prev')
             row.update(qlen=qlen, next=hex(first), prev=hex(last))
             row['head_evidence'] = self.b.evidence_at(address, 20)
-            require(qlen <= 4096, 'Queue exceeds diagnostic bound')
             at, previous = first, address
             visited = set()
             while at != address:
@@ -139,7 +139,8 @@ class Inspector:
         return row
 
     def tree(self, name, address):
-        row = {'name': name, 'root_address': hex(address), 'buffers': [], 'errors': []}
+        row = {'name': name, 'root_address': hex(address), 'buffers': [],
+               'unverified_buffers': [], 'errors': []}
         try:
             root = self.field('rb_root', address, 'rb_node')
             row['root_evidence'] = self.evidence('rb_root', address, 'rb_node')
@@ -148,18 +149,42 @@ class Inspector:
             offset, _ = self.find('sk_buff', 'rbnode')
             while stack:
                 node, parent = stack.pop()
-                require(node not in visited and len(visited) < 4096,
-                        'Cyclic/unbounded retransmission tree')
+                require(len(visited) < 4096, 'Unbounded retransmission tree')
+                if node in visited:
+                    row['errors'].append(f'Cyclic retransmission branch at {node:#x}')
+                    continue
                 visited.add(node)
-                parent_color = self.field('rb_node', node, '__rb_parent_color')
-                require(self.b.norm(parent_color & ~3) == self.b.norm(parent),
-                        'Socket tree parent mismatch')
-                row['buffers'].append(self.buffer(node - offset))
+                try:
+                    parent_color = self.field('rb_node', node, '__rb_parent_color')
+                    require(self.b.norm(parent_color & ~3) == self.b.norm(parent),
+                            'Socket tree parent mismatch')
+                except Exception as exc:
+                    # A broken branch must not discard independent siblings.
+                    # Its bytes can remain an unattributed candidate, but its
+                    # children cannot be followed as verified socket members.
+                    row['errors'].append(f'{node:#x}: {type(exc).__name__}: {exc}')
+                    try:
+                        key = self.buffer(node - offset)
+                        row['unverified_buffers'].append(key)
+                        self.unverified_references.setdefault(key, []).append({
+                            'queue': name, 'root_address': hex(address), 'node_address': hex(node),
+                            'expected_parent': hex(parent), 'reason': 'tree_parent_unverified',
+                            'error': str(exc)})
+                    except Exception as candidate_error:
+                        row['errors'].append(f'{node:#x} byte candidate: {candidate_error}')
+                    continue
+                try:
+                    row['buffers'].append(self.buffer(node - offset))
+                except Exception as exc:
+                    row['errors'].append(f'{node:#x}: {type(exc).__name__}: {exc}')
                 for member in ('rb_left', 'rb_right'):
-                    child = self.field('rb_node', node, member)
-                    if child:
-                        stack.append((child, node))
-            row['status'] = 'empty' if not visited else 'traversed'
+                    try:
+                        child = self.field('rb_node', node, member)
+                        if child:
+                            stack.append((child, node))
+                    except Exception as exc:
+                        row['errors'].append(f'{node:#x}.{member}: {type(exc).__name__}: {exc}')
+            row['status'] = 'partial' if row['errors'] else 'empty' if not visited else 'traversed'
         except Exception as exc:
             row['status'] = 'partial'
             row['errors'].append(f'{type(exc).__name__}: {exc}')
@@ -178,7 +203,49 @@ class FragmentInspector(Inspector):
         self.max_buffers = max_buffers
         self.attempted_bytes = 0
         self.payloads = {}
+        self.payload_parts = {}
         self.visiting = set()
+
+    def capture_segment(self, row, pieces, start, length, offset, segment, *, physical=False):
+        """Read captured pages independently; offsets preserve holes without zero filling."""
+        segment = dict(segment, payload_offset=offset, bytes=length, spans=[], ranges=[])
+        row['segments'].append(segment)
+        done = 0
+        while done < length:
+            point = start + done
+            count = min(length - done, 4096 - point % 4096)
+            remaining = self.max_total_bytes - self.attempted_bytes
+            if remaining <= 0:
+                row['missing_ranges'].append({'offset': offset + done, 'bytes': length - done,
+                                               'reason': 'payload_read_budget'})
+                break
+            count = min(count, remaining)
+            try:
+                if physical:
+                    spans = self.b.case.spans(point, count)
+                    self.attempted_bytes += count
+                    data = self.b.case.read_physical(point, count)
+                    direct = self.b.case.manifest['source']['page_offset_base'] + point
+                    require(data == self.b.layer.read(direct, count, pad=False), 'Physical and virtual reads disagree')
+                else:
+                    spans = []
+                    covered = 0
+                    for _, span_length, address, mapped, _ in self.b.layer.mapping(point, count):
+                        require(span_length == mapped, 'Unexpected mapping')
+                        spans.extend(self.b.case.spans(address, span_length))
+                        covered += span_length
+                    require(covered == count, 'Incomplete virtual mapping')
+                    self.attempted_bytes += count
+                    data = self.b.layer.read(point, count, pad=False)
+                require(len(data) == count, 'Short payload read')
+                pieces.append({'offset': offset + done, 'data': data})
+                segment['spans'].extend(spans)
+                segment['ranges'].append({'offset': offset + done, 'bytes': count,
+                                           'sha256': hashlib.sha256(data).hexdigest()})
+            except Exception as exc:
+                row['missing_ranges'].append({'offset': offset + done, 'bytes': count,
+                                               'reason': str(exc)})
+            done += count
 
     def initialize_pages(self):
         if self.vmemmap is None:
@@ -196,9 +263,9 @@ class FragmentInspector(Inspector):
         require(len(self.buffers) < self.max_buffers, 'Total skb count limit reached')
         require(len(self.visiting) < 32, 'Fragment recursion limit reached')
         self.visiting.add(address)
-        row = {'skb_address': key, 'errors': [], 'segments': []}
+        row = {'skb_address': key, 'errors': [], 'segments': [], 'missing_ranges': []}
         self.buffers[key] = row
-        chunks = []
+        pieces = []
         assembled = 0
         try:
             values = {name: self.field('sk_buff', address, name)
@@ -207,22 +274,14 @@ class FragmentInspector(Inspector):
             row['field_evidence'] = {name: self.evidence('sk_buff', address, name) for name in values}
             require(0 <= values['data_len'] <= values['len'] <= self.max_buffer_bytes,
                     'Invalid skb length')
-            require(self.attempted_bytes + values['len'] <= self.max_total_bytes,
-                    'Total payload byte budget reached')
-            self.attempted_bytes += values['len']
             linear = values['len'] - values['data_len']
             require(values['head'] <= values['data'] <= values['head'] + values['tail']
                     <= values['head'] + values['end'], 'Invalid skb head bounds')
             require(values['head'] + values['tail'] - values['data'] == linear,
                     'Head length does not match data/tail')
             if linear:
-                chunks.append(self.b.layer.read(values['data'], linear, pad=False))
+                self.capture_segment(row, pieces, values['data'], linear, assembled, {'kind': 'linear'})
                 assembled += linear
-                spans = []
-                for _, length, physical, mapped, _ in self.b.layer.mapping(values['data'], linear):
-                    require(length == mapped, 'Unexpected mapping')
-                    spans.extend(self.b.case.spans(physical, length))
-                row['segments'].append({'kind': 'linear', 'bytes': linear, 'spans': spans})
             if values['data_len']:
                 shared = values['head'] + values['end']
                 number = self.field('skb_shared_info', shared, 'nr_frags')
@@ -258,45 +317,59 @@ class FragmentInspector(Inspector):
                     segment = {'kind': 'page_fragment', 'index': index, 'bytes': length,
                                'page_address': hex(page), 'pfn': pfn, 'page_offset': offset,
                                'physical_address': hex(physical),
-                               'metadata_evidence': self.b.evidence_at(frag, frag_size),
-                               'spans': self.b.case.spans(physical, length)}
-                    row['segments'].append(segment)
-                    data = self.b.case.read_physical(physical, length)
-                    direct = self.b.case.manifest['source']['page_offset_base'] + physical
-                    require(data == self.b.layer.read(direct, length, pad=False),
-                            'Physical and virtual reads disagree')
-                    chunks.append(data)
+                               'metadata_evidence': self.b.evidence_at(frag, frag_size)}
+                    self.capture_segment(row, pieces, physical, length, assembled, segment, physical=True)
                     assembled += length
                 linked = []
                 while frag_list:
                     require(len(linked) < 4096 and frag_list not in linked, 'Cyclic/unbounded frag_list')
                     linked.append(frag_list)
                     child_key = self.buffer(frag_list)
-                    require(self.buffers[child_key]['status'] == 'complete' and child_key in self.payloads,
-                            'Child skb data is incomplete')
-                    require(assembled + len(self.payloads[child_key]) <= values['len'],
+                    child = self.buffers[child_key]
+                    child_length = child.get('fields', {}).get('len')
+                    require(type(child_length) is int, 'Child skb length unavailable')
+                    require(assembled + child_length <= values['len'],
                             'Fragment list exceeds skb length')
-                    chunks.append(self.payloads[child_key])
-                    assembled += len(self.payloads[child_key])
+                    pieces.extend({'offset': assembled + part['offset'], 'data': part['data']}
+                                  for part in self.payload_parts.get(child_key, []))
+                    row['missing_ranges'].extend(dict(gap, offset=assembled + gap['offset'])
+                                                 for gap in child.get('missing_ranges', []))
                     row['segments'].append({'kind': 'frag_list', 'skb': child_key,
-                                             'bytes': len(self.payloads[child_key])})
+                                             'bytes': child_length, 'payload_offset': assembled})
+                    assembled += child_length
                     frag_list = self.field('sk_buff', frag_list, 'next')
-            data = b''.join(chunks)
-            require(len(data) == values['len'], 'Reconstructed skb length mismatch')
-            self.payloads[key] = data
-            row.update(status='complete', recovered_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            require(assembled == values['len'], 'Reconstructed skb length mismatch')
         except Exception as exc:
             row['status'] = 'partial_or_invalid'
             row['errors'].append(f'{type(exc).__name__}: {exc}')
-            if assembled and chunks:
-                prefix = b''.join(chunks)
-                require(len(prefix) == assembled, 'Recovered skb prefix length mismatch')
-                self.payloads[key] = prefix
-                row.update(status='partial_prefix', recovered_bytes=len(prefix),
-                           sha256=hashlib.sha256(prefix).hexdigest(),
-                           payload_scope='contiguous_start_of_skb_only')
         finally:
             self.visiting.remove(address)
+        if not hasattr(self, 'payload_parts'):
+            self.payload_parts = {}
+        # Join only adjacent captured pieces. Keep every later island separately.
+        merged = []
+        for part in sorted(pieces, key=lambda p: p['offset']):
+            if merged and merged[-1]['offset'] + len(merged[-1]['data']) == part['offset']:
+                merged[-1]['data'].extend(part['data'])
+            else:
+                merged.append({'offset': part['offset'], 'data': bytearray(part['data'])})
+        merged = [dict(p, data=bytes(p['data'])) for p in merged]
+        self.payload_parts[key] = merged
+        total = sum(len(p['data']) for p in merged)
+        prefix = merged[0]['data'] if merged and merged[0]['offset'] == 0 else b''
+        declared = row.get('fields', {}).get('len')
+        if prefix or declared == 0:
+            self.payloads[key] = prefix
+        complete = declared == len(prefix) and not row['errors'] and not row['missing_ranges']
+        row.update(status='complete' if complete else 'partial_prefix' if prefix else
+                   'partial_ranges' if merged else 'partial_or_invalid', recovered_bytes=total,
+                   contiguous_prefix_bytes=len(prefix),
+                   payload_scope='complete_skb' if complete else 'separate_ranges_with_original_offsets')
+        if prefix:
+            row['sha256'] = hashlib.sha256(prefix).hexdigest()
+        if declared is not None and assembled < declared:
+            row['missing_ranges'].append({'offset': assembled, 'bytes': declared - assembled,
+                                           'reason': 'unreadable_or_invalid_segment_metadata'})
         return key
 
 
@@ -352,31 +425,124 @@ def assemble_tcp(copied, segments):
     return bytes(recovered)
 
 
+def tcp_ranges(copied, segments):
+    """Return separate verified ranges relative to copied_seq; never fill gaps."""
+    parts = []
+    for item in segments:
+        controls = bool(item['flags'] & 2) + bool(item['flags'] & 1)
+        require((item['end_seq'] - item['seq']) & 0xffffffff == item['length'] + controls,
+                'TCP sequence extent disagrees with declared skb length')
+        base = (item['seq'] + bool(item['flags'] & 2) - copied) & 0xffffffff
+        if base >= 0x80000000:
+            base -= 1 << 32
+        for part in item['parts']:
+            start, data = base + part['offset'], part['data']
+            require(0 <= part['offset'] <= item['length'] - len(data), 'TCP payload part outside skb')
+            if start < 0:
+                data, start = data[min(-start, len(data)):], 0
+            if data:
+                parts.append({'offset': start, 'data': data})
+    ranges = []
+    for part in sorted(parts, key=lambda part: part['offset']):
+        if ranges:
+            end = ranges[-1]['offset'] + len(ranges[-1]['data'])
+            require(part['offset'] >= end, 'TCP ranges overlap; cannot establish an unambiguous stream')
+            if part['offset'] == end:
+                ranges[-1]['data'].extend(part['data'])
+                continue
+        ranges.append(dict(part, data=bytearray(part['data'])))
+    return [dict(part, data=bytes(part['data'])) for part in ranges]
+
+
 def receive_stream(probe, sock, queue, output, name):
-    row = {'status': 'partial', 'errors': [], 'sequence_records': []}
+    row = {'status': 'partial', 'errors': [], 'sequence_records': [], 'payload_ranges': []}
     try:
-        require(queue['status'] in ('empty', 'traversed'), 'Receive queue traversal incomplete')
         copied = probe.field('tcp_sock', sock, 'copied_seq')
         row['copied_seq'] = copied
         row['copied_seq_evidence'] = probe.evidence('tcp_sock', sock, 'copied_seq')
         segments = []
+        complete = queue['status'] in ('empty', 'traversed')
         for key in queue['buffers']:
-            require(key in probe.payloads and probe.buffers[key]['status'] == 'complete',
-                    f'Incomplete skb {key} cannot form a verified TCP stream')
-            cb = probe.address('sk_buff', int(key, 16), 'cb')[0]
-            item = {'skb': key, 'seq': probe.field('tcp_skb_cb', cb, 'seq'),
-                    'end_seq': probe.field('tcp_skb_cb', cb, 'end_seq'),
-                    'flags': probe.field('tcp_skb_cb', cb, 'tcp_flags')}
-            row['sequence_records'].append(dict(item, evidence=probe.b.evidence_at(cb, 16)))
-            segments.append(dict(item, data=probe.payloads[key]))
-        data = assemble_tcp(copied, segments)
-        row['status'] = 'empty' if not data else 'complete'
-        row['recovered_bytes'] = len(data)
-        if data:
-            row['payload'] = export_bytes(output, Path('streams') / (name + '.bin'), data,
-                                          getattr(probe, 'text_encoding', 'auto'))
+            try:
+                buffer = probe.buffers[key]
+                if buffer['status'] != 'complete':
+                    row['errors'].append(f'Incomplete skb {key}: exporting only verified sequence ranges')
+                cb = probe.address('sk_buff', int(key, 16), 'cb')[0]
+                item = {'skb': key, 'seq': probe.field('tcp_skb_cb', cb, 'seq'),
+                        'end_seq': probe.field('tcp_skb_cb', cb, 'end_seq'),
+                        'flags': probe.field('tcp_skb_cb', cb, 'tcp_flags'),
+                        'length': buffer['fields']['len']}
+                row['sequence_records'].append(dict(item, evidence=probe.b.evidence_at(cb, 16)))
+                parts = getattr(probe, 'payload_parts', {}).get(key)
+                if parts is None:
+                    parts = [{'offset': 0, 'data': probe.payloads[key]}] if key in probe.payloads else []
+                segments.append(dict(item, parts=parts))
+                complete = complete and buffer['status'] == 'complete'
+            except Exception as exc:
+                complete = False
+                row['errors'].append(f'{key}: {type(exc).__name__}: {exc}')
+        ranges = tcp_ranges(copied, segments)
+        complete = complete and (not ranges or (len(ranges) == 1 and ranges[0]['offset'] == 0))
+        row['status'] = ('complete' if ranges else 'empty') if complete else 'partial'
+        row['recovered_bytes'] = sum(len(part['data']) for part in ranges)
+        for index, part in enumerate(ranges):
+            relative = Path('streams') / (name + ('' if complete else f'.range-{index}') + '.bin')
+            payload = export_bytes(output, relative, part['data'], getattr(probe, 'text_encoding', 'auto'))
+            row['payload_ranges'].append({'stream_offset': part['offset'], **payload})
+            if index == 0 and part['offset'] == 0:
+                row['payload'] = payload
+        row['payload_scope'] = 'complete_observed_receive_queue' if complete else 'verified_ranges_with_unresolved_gaps_or_tail'
     except Exception as exc:
         row['errors'].append(f'{type(exc).__name__}: {exc}')
+    return row
+
+
+def queue_payload_view(probe, sock, socket, queue, key):
+    """Keep raw skb bytes and separately identify this queue's useful byte window."""
+    row = {'skb': key, 'queue': queue, 'status': 'partial', 'ranges': []}
+    try:
+        if queue == 'sk_error_queue':
+            return dict(row, status='raw_only', reason='Error-queue layout is not a received application message')
+        skb = int(key, 16)
+        length = probe.buffers[key]['fields']['len']
+        if socket['family'] == 1:
+            kind = probe.field('sock', sock, 'sk_type')
+            consumed = probe.field('unix_skb_parms', probe.address('sk_buff', skb, 'cb')[0], 'consumed') if kind == 1 else 0
+            start, meta = unix_window(length, kind, consumed)
+        elif socket['protocol'] == 17:
+            values = probe.buffers[key]['fields']
+            try:
+                transport = probe.field('sk_buff', skb, 'transport_header')
+            except (KeyError, ValueError):
+                transport = probe.field('sk_buff', skb, 'headers.transport_header')
+            header = probe.b.layer.read(values['head'] + transport, 8, pad=False)
+            start, meta = udp_window(length, values['data'], values['head'], transport, header)
+            meta['message_semantics'] = 'datagram'
+            meta['udp_header_evidence'] = probe.b.evidence_at(values['head'] + transport, 8)
+        else:
+            cb = probe.address('sk_buff', skb, 'cb')[0]
+            begin, finish, flags = (probe.field('tcp_skb_cb', cb, name) for name in ('seq', 'end_seq', 'tcp_flags'))
+            role = {'sk_receive_queue': 'receive_unread', 'sk_write_queue': 'send_queue',
+                    'tcp_rtx_queue': 'retransmit_queue'}.get(queue, 'receive_out_of_order')
+            start, meta = tcp_window(length, begin, finish, flags, role,
+                copied_seq=probe.field('tcp_sock', sock, 'copied_seq'),
+                snd_una=probe.field('tcp_sock', sock, 'snd_una'))
+            meta['message_semantics'] = 'stream'
+        row.update(meta, skb_length=length, skipped_prefix_bytes=start,
+                   payload_length=length - start, scope='queue_payload_window')
+        (probe.output / 'queue-views').mkdir(exist_ok=True)
+        for part in probe.payload_parts.get(key, []):
+            lo, hi = max(start, part['offset']), min(length, part['offset'] + len(part['data']))
+            if hi <= lo:
+                continue
+            data = part['data'][lo - part['offset']:hi - part['offset']]
+            relative = Path('queue-views') / f'{sock:x}-{skb:x}-{queue}-{lo:x}.bin'
+            row['ranges'].append({**export_bytes(probe.output, relative, data),
+                                  'payload_offset': lo - start, 'skb_offset': lo})
+        row['recovered_bytes'] = sum(part['bytes'] for part in row['ranges'])
+        row['status'] = 'complete' if row['recovered_bytes'] == row['payload_length'] else 'partial'
+    except Exception as exc:
+        row['error'] = f'{type(exc).__name__}: {exc}'
     return row
 
 
@@ -461,6 +627,8 @@ def inspect_socket(probe, filp, owners, all_queues):
             except Exception as exc:
                 queue = {'name': field, 'status': 'partial', 'buffers': [], 'errors': [str(exc)]}
             row['queues'].append(queue)
+        row['payload_views'] = [queue_payload_view(probe, sock, row, q['name'], key)
+                                for q in row['queues'] for key in q['buffers']]
         if family != 1 and protocol == 6 and state != 10:
             row['receive_stream'] = receive_stream(probe, sock, row['queues'][0], probe.output,
                                                     'socket-' + format(filp, 'x'))
@@ -469,7 +637,8 @@ def inspect_socket(probe, filp, owners, all_queues):
         row['status'] = 'decoded'
         if (row['errors'] or any(q['status'] == 'partial' for q in row['queues'])
                 or any(key not in probe.payloads or probe.buffers[key]['status'] != 'complete' for key in keys)
-                or row.get('receive_stream', {}).get('status') == 'partial'):
+                or row.get('receive_stream', {}).get('status') == 'partial'
+                or any(view['status'] == 'partial' for view in row['payload_views'])):
             row['status'] = 'partial'
     except Exception as exc:
         row['errors'].append(f'{type(exc).__name__}: {exc}')

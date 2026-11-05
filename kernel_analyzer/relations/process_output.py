@@ -323,7 +323,7 @@ def resolve_thread(data, host_pid, host_tid):
     base = '/processes/' + str(host_pid)
     ref = base + '/threads/' + str(i)
     fields = ('task_address', 'tid', 'namespace_tid', 'pid_namespace_inum', 'start_boottime_ns',
-              'state_bits', 'on_cpu', 'mm_address', 'saved_registers', 'saved_syscall_number', 'kernel_frames')
+              'state_bits', 'on_cpu', 'mm_address', 'saved_registers', 'saved_syscall_number', 'kernel_frames', 'unwinder')
     return {'capture_ref': '/capture', 'process_ref': base, 'thread_ref': ref,
         'source_refs': {key: base + '/' + key for key in ('threads', 'address_spaces') if key in process},
         'field_refs': {key: ref + '/' + key for key in fields if key in thread},
@@ -739,12 +739,10 @@ class KernelData:
         return with_errors(out, row)
 
     def kernel_data(self, row):
-        if not row or row.get('status') in ('unsupported', 'not_applicable'):
+        if not row:
             return None
-        if row.get('status') == 'unavailable':
-            errors = read_errors(row)
-            return {'errors': errors} if errors else None
-        out = pick(row, ('receive_unread_bytes', 'send_not_sent_bytes', 'send_unacknowledged_bytes',
+        out = pick(row, ('status', 'reason', 'limit', 'limits', 'truncated', 'source',
+            'receive_unread_bytes', 'send_not_sent_bytes', 'send_unacknowledged_bytes',
             'peer_receive_window_bytes', 'queued_bytes', 'head', 'tail', 'counter',
             'buffers', 'sequence', 'sequences', 'ready_list_count', 'overflow_transfer_active'))
         if 'interests' in row:
@@ -829,13 +827,13 @@ class KernelData:
     def thread(row):
         out = pick(row, ('tid', 'task_address', 'state_bits', 'on_cpu', 'saved_registers', 'kernel_frames',
             'namespace_tid', 'pid_namespace_inum', 'start_boottime_ns', 'mm_address', 'identity_errors',
-            'unwind_stop', 'saved_syscall_number', 'saved_syscall_name', 'syscall_abi'))
+            'unwind_stop', 'unwinder', 'saved_syscall_number', 'saved_syscall_name', 'syscall_abi'))
         out['context_status'] = row.get('status', 'not_recorded')
         out['syscall_status'] = row.get('syscall_status', 'not_available')
         if 'saved_registers' in row:
             out['saved_registers'] = pick(row['saved_registers'], ('orig_ax', 'ip', 'sp', 'cs', 'di', 'si', 'dx', 'r10', 'r8', 'r9'))
         if 'kernel_frames' in row:
-            out['kernel_frames'] = [pick(f, ('ip', 'sp', 'function')) for f in row['kernel_frames']]
+            out['kernel_frames'] = [pick(f, ('ip', 'sp', 'bp', 'function', 'unwinder')) for f in row['kernel_frames']]
         verified = row.get('syscall_status') == 'verified_saved_context'
         out['syscall'] = row.get('syscall', {}).get('number') if verified else None
         if verified:

@@ -9,7 +9,6 @@ import sys
 for _candidate in [
     os.environ.get('KERNEL_ANALYZER_VENDOR'),
     str(Path(__file__).resolve().parent.parent / 'vendor'),
-    r'D:\BoB\Project\KKudroK\experiments\kernel_web_preview_20261104\vendor',
 ]:
     if _candidate and Path(_candidate).is_dir() and _candidate not in sys.path:
         sys.path.insert(0, _candidate)
@@ -28,6 +27,26 @@ except ImportError:
 
     class ELFError(ValueError):
         pass
+
+
+def elf_executable_segments(raw, file_size):
+    """Known ELF executable segments, explicitly not inferred function boundaries."""
+    if len(raw) < 64 or raw[:7] != b'\x7fELF\x02\x01\x01' or struct.unpack_from('<H', raw, 18)[0] != 62:
+        raise ValueError('Executable segment decoding requires a captured x86-64 ELF header')
+    phoff = struct.unpack_from('<Q', raw, 32)[0]
+    phsize, count = struct.unpack_from('<HH', raw, 54)
+    if phsize < 56 or count > 4096 or phoff + count*phsize > len(raw):
+        raise ValueError('ELF program headers are incomplete or outside the metadata bound')
+    segments = []
+    for index in range(count):
+        kind, flags, offset, va, pa, size, memsize, align = struct.unpack_from('<IIQQQQQQ', raw, phoff+index*phsize)
+        if kind == 1 and flags & 1 and size:
+            if size > memsize or offset + size > file_size:
+                raise ValueError('ELF executable segment outside observed file size')
+            segments.append({'name': f'executable segment {index} (function boundaries unknown)',
+                'file_offset': offset, 'declared_size': size, 'kind': 'executable_segment',
+                'symbol_status': 'unavailable', 'section': None})
+    return segments
 
 
 def _stdlib_elf_functions(raw: bytes):
@@ -118,27 +137,8 @@ def elf_functions(raw):
 
 
 def _fallback_disasm(raw: bytes, base_addr: int):
-    pos = 0
-    out = []
-    while pos < len(raw):
-        addr = base_addr + pos
-        if raw[pos:pos + 2] == b'\x0f\x05':
-            out.append({'address': hex(addr), 'size': 2, 'bytes_hex': '0f05', 'mnemonic': 'syscall', 'operands': ''})
-            pos += 2
-        elif raw[pos] == 0xC3:
-            out.append({'address': hex(addr), 'size': 1, 'bytes_hex': 'c3', 'mnemonic': 'ret', 'operands': ''})
-            pos += 1
-        elif raw[pos] == 0x55:
-            out.append({'address': hex(addr), 'size': 1, 'bytes_hex': '55', 'mnemonic': 'push', 'operands': 'rbp'})
-            pos += 1
-        elif raw[pos:pos + 3] == b'\x48\x89\xe5':
-            out.append({'address': hex(addr), 'size': 3, 'bytes_hex': '4889e5', 'mnemonic': 'mov', 'operands': 'rbp, rsp'})
-            pos += 3
-        else:
-            b = raw[pos:pos + 1]
-            out.append({'address': hex(addr), 'size': 1, 'bytes_hex': b.hex(), 'mnemonic': 'db', 'operands': f'0x{b[0]:02x}'})
-            pos += 1
-    return out
+    # Preserve bytes, but never invent instruction boundaries without a decoder.
+    return []
 
 
 def read_mapping(reader, layout, mm, address, size):
@@ -158,7 +158,12 @@ def read_mapping(reader, layout, mm, address, size):
     return bytes(raw), extents
 
 
-def inspect_memfd_code(reader, layout, processes, issues):
+def inspect_memfd_code(reader, layout, processes, issues, limits=None):
+    limits = dict({'file_metadata_bytes': 1024*1024, 'case_metadata_bytes': 16*1024*1024,
+        'objects': 64, 'functions_per_mapping': 64, 'functions': 256,
+        'bytes_per_function': 4096, 'code_bytes': 1024*1024}, **(limits or {}))
+    if any(type(value) is not int or value <= 0 for value in limits.values()):
+        raise ValueError('memfd analysis limits must be positive integers')
     from kernel_analyzer.forensics.shared import cache_page, fds, path_name, task_threads
     from kernel_analyzer.relations.kernel_io import AnalysisError
     from kernel_analyzer.relations.memory_context import walk_vmas
@@ -201,65 +206,91 @@ def inspect_memfd_code(reader, layout, processes, issues):
                                                         'readable':bool(mode&1),'writable':bool(mode&2)})
                 except AnalysisError as error:
                     issues.issue('memfd_fd',error,pid=pid,fd=fd)
-        mm=reader.value(task,'task_struct','mm')
-        if not mm:
-            continue
-        meta={'vmas':[],'errors':[],'error_count':0}
-        def report(stage,error,*_): issues.issue('memfd_'+stage,error,pid=pid)
-        try:
-            for vma in walk_vmas(reader,layout,reader.value,report,4096,mm,meta):
-                if not vma['file']:
-                    continue
-                try:
-                    key=identify(vma['file'])
-                    if not key:
+        spaces = process.get('thread_address_spaces') or [{'task_address':process['task_address'],
+            'mm_address':hex(reader.value(task,'task_struct','mm'))}]
+        seen_mms=set()
+        for space in spaces:
+            if space.get('mm_address') in seen_mms:
+                continue
+            seen_mms.add(space.get('mm_address'))
+            mm=int(space['mm_address'],16) if space.get('mm_address') else 0
+            if not mm:
+                continue
+            meta={'vmas':[],'errors':[],'error_count':0}
+            def report(stage,error,*_): issues.issue('memfd_'+stage,error,pid=pid)
+            try:
+                for vma in walk_vmas(reader,layout,reader.value,report,4096,mm,meta):
+                    if not vma['file']:
                         continue
-                    flags=vma['flags']
-                    objects[key]['mappings'].append({'pid':pid,'task_address':process['task_address'],
-                        'mm_address':hex(mm),'start':hex(vma['start']),'end':hex(vma['end']),
-                        'file_offset':vma['file_page_offset']*4096,
-                        'permissions':''.join(letter if flags&bit else '-' for bit,letter in [(1,'r'),(2,'w'),(4,'x')]),
-                        'shared':bool(flags&8),'functions':[]})
-                except AnalysisError as error:
-                    issues.issue('memfd_mapping',error,pid=pid,virtual_address=hex(vma['start']))
-        except AnalysisError as error:
-            issues.issue('memfd_vmas',error,pid=pid)
+                    try:
+                        key=identify(vma['file'])
+                        if not key:
+                            continue
+                        flags=vma['flags']
+                        objects[key]['mappings'].append({'pid':pid,'task_address':process['task_address'],
+                            'mm_address':hex(mm),'mapping_task_address':space['task_address'],'start':hex(vma['start']),'end':hex(vma['end']),
+                            'file_offset':vma['file_page_offset']*4096,
+                            'permissions':''.join(letter if flags&bit else '-' for bit,letter in [(1,'r'),(2,'w'),(4,'x')]),
+                            'shared':bool(flags&8),'functions':[]})
+                    except AnalysisError as error:
+                        issues.issue('memfd_mapping',error,pid=pid,virtual_address=hex(vma['start']))
+            except AnalysisError as error:
+                issues.issue('memfd_vmas',error,pid=pid)
     executable=[(key,obj) for key,obj in objects.items() if any('x' in m['permissions'] for m in obj['mappings'])]
-    if len(executable)>16:
-        issues.issue('memfd_code_limit','More than 16 executable memfd objects')
+    if len(executable)>limits['objects']:
+        issues.issue('memfd_code_limit',f"Executable memfd object limit: {limits['objects']}")
     decoder=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64) if HAS_CAPSTONE_ELFTOOLS else None
     functions_read=0
     bytes_read=0
+    metadata_bytes=0
     budget_reported=False
-    for (inode,mapping),obj in executable[:16]:
+    for (inode,mapping),obj in executable[:limits['objects']]:
         obj['metadata_status']='unavailable'
         try:
             size=obj['file_size']
-            if not 0<size<=65536:
-                raise AnalysisError('Captured ELF file size exceeds 64 KiB metadata budget or is empty')
+            if not 0<size<(1<<63):
+                raise AnalysisError('Invalid or empty captured ELF size')
+            take=min(size,limits['file_metadata_bytes'],limits['case_metadata_bytes']-metadata_bytes)
             pages=[];sources=[]
-            for index in range((size+4095)//4096):
-                raw,source=cache_page(reader,layout,mapping,inode,index)
-                pages.append(raw);sources.append(source)
-            image=b''.join(pages)[:size]
-            functions=elf_functions(image)
-            obj.update(metadata_status='collected',architecture='x86_64',file_sha256=hashlib.sha256(image).hexdigest(),
-                       metadata_sources=sources,function_count=len(functions))
+            for index in range((take+4095)//4096):
+                try:
+                    raw,source=cache_page(reader,layout,mapping,inode,index)
+                    pages.append(raw[:min(4096,take-index*4096)]);sources.append(source)
+                    metadata_bytes += len(pages[-1])
+                except AnalysisError as error:
+                    issues.issue('memfd_metadata_page',error,inode_address=hex(inode),file_offset=index*4096)
+                    break
+            image=b''.join(pages)
+            symbol_error=None
+            try:
+                functions=elf_functions(image)
+            except (ELFError,ValueError,KeyError,IndexError,TypeError,struct.error) as error:
+                symbol_error=str(error); functions=[]
+            if not functions:
+                functions=elf_executable_segments(image,size)
+            metadata_complete=len(image)==size and symbol_error is None
+            obj.update(metadata_status='collected' if metadata_complete else 'partial',architecture='x86_64',
+                metadata_sha256=hashlib.sha256(image).hexdigest(),metadata_bytes=len(image),
+                file_sha256=hashlib.sha256(image).hexdigest() if len(image)==size else None,
+                metadata_sources=sources,function_count=sum(f.get('kind')!='executable_segment' for f in functions),
+                executable_region_count=len(functions),symbol_error=symbol_error)
+            if not metadata_complete:
+                issues.issue('memfd_metadata_partial','Only a captured prefix/program headers are available; function symbols may be missing',inode_address=hex(inode))
             for mapped in obj['mappings']:
                 if 'x' not in mapped['permissions']:
                     continue
                 begin,end=int(mapped['start'],16),int(mapped['end'],16)
                 selected=[f for f in functions if mapped['file_offset']<=f['file_offset']<mapped['file_offset']+end-begin]
                 mapped['function_count']=len(selected)
-                for function in selected[:16]:
-                    if functions_read>=64 or bytes_read>=32768:
+                for function in selected[:limits['functions_per_mapping']]:
+                    if functions_read>=limits['functions'] or bytes_read>=limits['code_bytes']:
                         mapped['code_budget_exceeded']=True
                         if not budget_reported:
-                            issues.issue('memfd_code_budget','64 functions or 32 KiB case code budget reached')
+                            issues.issue('memfd_code_budget','Case code/function analysis budget reached; see reported limits')
                             budget_reported=True
                         break
                     address=begin+function['file_offset']-mapped['file_offset']
-                    count=min(function['declared_size'],end-address,512,32768-bytes_read)
+                    count=min(function['declared_size'],end-address,limits['bytes_per_function'],limits['code_bytes']-bytes_read)
                     functions_read+=1
                     bytes_read+=count
                     item={**function,'virtual_start':hex(address),'virtual_end':hex(address+count),
@@ -275,14 +306,13 @@ def inspect_memfd_code(reader, layout, processes, issues):
                         item.update(status='collected',bytes_hex=raw.hex(),length=len(raw),extents=extents,
                                     sha256=hashlib.sha256(raw).hexdigest(),instructions=instructions,
                                     decoded_bytes=sum(i['size'] for i in instructions),
-                                    cache_equals_memory=raw==image[function['file_offset']:function['file_offset']+count])
+                                    decoding_status='decoded' if decoder is not None else 'unsupported_decoder',
+                                    cache_equals_memory=raw==image[function['file_offset']:function['file_offset']+count] if function['file_offset']+count<=len(image) else None)
                     except AnalysisError as error:
                         item['error']=str(error);issues.issue('memfd_function_bytes',error,pid=mapped['pid'],address=hex(address))
         except (AnalysisError, ELFError, ValueError, KeyError, IndexError, TypeError) as error:
             obj['error']=str(error);issues.issue('memfd_elf',error,inode_address=hex(inode))
-    return {'objects':[obj for _,obj in executable[:16]],
-            'decoder':{'name':'capstone' if HAS_CAPSTONE_ELFTOOLS else 'stdlib_fallback','version':capstone.__version__ if HAS_CAPSTONE_ELFTOOLS else '1.0'},
-            'scope':{'selected_processes_only':True,'file_metadata_limit':65536,'objects_limit':16,
-                     'functions_per_mapping_limit':16,'bytes_per_function_limit':512,
-                     'case_functions_limit':64,'case_code_bytes_limit':32768},
-            'interpretation':'Captured ELF symbols describe function ranges; instructions are decoded from process mapping bytes, not an external binary. Execute permission alone does not prove execution.'}
+    return {'objects':[obj for _,obj in executable[:limits['objects']]],
+            'decoder':{'name':'capstone' if HAS_CAPSTONE_ELFTOOLS else 'unavailable','version':capstone.__version__ if HAS_CAPSTONE_ELFTOOLS else None},
+            'scope':{'selected_processes_only':True,**limits,'metadata_bytes_examined':metadata_bytes,'code_bytes_examined':bytes_read},
+            'interpretation':'Captured ELF symbols describe function ranges; executable-segment fallbacks explicitly have unknown function boundaries; instructions are decoded from process mapping bytes, not an external binary. Execute permission alone does not prove execution.'}

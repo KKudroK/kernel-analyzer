@@ -1,6 +1,6 @@
 """References held outside ordinary file descriptor tables.
 
-Linux 6.18-style UNIX SCM_RIGHTS queues and io_uring registered file nodes.
+UNIX SCM_RIGHTS queues and version-selected io_uring registered file tables.
 Root discovery is bounded to indexed UNIX sockets and io_uring FDs; this is not
 a whole-heap reconstruction or a complete in-flight io_uring request decoder."""
 from __future__ import annotations
@@ -25,15 +25,16 @@ FIELDS = {
     'unix_sock': 'scm_stat.nr_fds.counter',
     'unix_skb_parms': 'fp pid uid.val gid.val consumed',
     'scm_fp_list': 'count max fp',
-    'io_ring_ctx': 'file_table.data.nr file_table.data.nodes file_table.bitmap',
+    'io_ring_ctx': 'file_table.data.nr file_table.data.nodes file_table.bitmap file_table.files nr_user_files',
     'io_rsrc_node': 'type refs file_ptr',
+    'io_fixed_file': 'file_ptr',
 }
 
 
 class PendingLayout:
     @staticmethod
     def load(path, cache, compiler):
-        key = {'source': identity.file_identity(path), 'pending_layout': 1}
+        key = {'source': identity.file_identity(path), 'pending_layout': 2}
         data = cache.get('pending_isf', key)
         if data:
             return compiler(data), True
@@ -186,36 +187,57 @@ class PendingResources:
     def ring(self, file):
         self.stats['io_uring_rings'] += 1
         ctx = self.r.value(file, 'file', 'private_data')
-        count = self.value(ctx, 'io_ring_ctx', 'file_table.data.nr')
-        nodes = self.value(ctx, 'io_ring_ctx', 'file_table.data.nodes')
+        modern = self.l.has('io_ring_ctx', 'file_table.data.nr') and self.l.has('io_ring_ctx', 'file_table.data.nodes')
+        if modern:
+            count = self.value(ctx, 'io_ring_ctx', 'file_table.data.nr')
+            nodes = self.value(ctx, 'io_ring_ctx', 'file_table.data.nodes')
+            stride, field_offset = 8, 0
+        elif self.l.has('io_ring_ctx', 'nr_user_files') and self.l.has('io_ring_ctx', 'file_table.files'):
+            count = self.value(ctx, 'io_ring_ctx', 'nr_user_files')
+            nodes = self.value(ctx, 'io_ring_ctx', 'file_table.files')
+            stride = self.l.sizes.get('io_fixed_file', 0)
+            field = self.l.field('io_fixed_file', 'file_ptr')
+            field_offset = field['offset']
+            if not (8 <= stride <= 256 and field['size'] == 8 and 0 <= field_offset <= stride - 8):
+                raise AnalysisError('Unsupported io_fixed_file slot layout')
+        else:
+            raise AnalysisError('Unsupported io_uring registered file table layout')
         if count > self.max_nodes or count and not nodes:
             raise AnalysisError('io_uring registered table exceeds bound/null')
         owners = self.inputs.owners([file], 0)
         ring = {'ring_file_address': hex(file), 'context_address': hex(ctx), 'owners': owners,
-                'capacity': count, 'slots': [], 'inflight_requests_status': 'not_decoded'}
+                'capacity': count, 'slots': [], 'inflight_requests_status': 'not_decoded',
+                'table_layout': 'resource_nodes' if modern else 'flat_tagged_files'}
         self.rings.append(ring)
         bitmap = self.value(ctx, 'io_ring_ctx', 'file_table.bitmap')
         bits = self.r.read(bitmap, (count + 7) // 8) if count and bitmap else None
         for first in range(0, count, 256):
             size = min(256, count - first)
-            data = self.r.read(nodes + first * 8, size * 8)
-            for offset, (node,) in enumerate(struct.iter_unpack('<Q', data)):
+            data = self.r.read(nodes + first * stride, size * stride)
+            for offset in range(size):
+                node = struct.unpack_from('<Q', data, offset * stride + field_offset)[0]
                 index = first + offset
                 if bits is not None and bool(bits[index // 8] & (1 << (index & 7))) != bool(node):
                     raise AnalysisError('io_uring registered bitmap/node mismatch')
                 if not node:
                     continue  # Registered table can intentionally contain holes.
-                if self.value(node, 'io_rsrc_node', 'type') != 0:
-                    raise AnalysisError('io_uring node is not a file resource')
-                refs = self.value(node, 'io_rsrc_node', 'refs')
-                if not 0 < refs < 1 << 31:
-                    raise AnalysisError('Invalid io_uring resource node references')
-                tagged = self.value(node, 'io_rsrc_node', 'file_ptr')
+                if modern:
+                    if self.value(node, 'io_rsrc_node', 'type') != 0:
+                        raise AnalysisError('io_uring node is not a file resource')
+                    refs = self.value(node, 'io_rsrc_node', 'refs')
+                    if not 0 < refs < 1 << 31:
+                        raise AnalysisError('Invalid io_uring resource node references')
+                    tagged = self.value(node, 'io_rsrc_node', 'file_ptr')
+                else:
+                    tagged = node
                 address = untag_registered_file(tagged)
                 holder = {'kind': 'io_uring_registered_file', 'ring_file_address': hex(file),
                           'slot': index, 'owners': owners}
                 key = self.held_file(address, holder)
-                ring['slots'].append({'slot': index, 'file_address': key, 'node_address': hex(node), 'tag_bits': tagged & 3})
+                slot = {'slot': index, 'file_address': key, 'tag_bits': tagged & 3}
+                slot.update({'node_address': hex(node)} if modern else
+                            {'slot_address': hex(nodes + index * stride + field_offset)})
+                ring['slots'].append(slot)
                 self.stats['registered_file_references'] += 1
 
     def run(self, processes) -> StageResult:

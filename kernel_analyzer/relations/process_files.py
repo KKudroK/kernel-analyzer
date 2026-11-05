@@ -28,7 +28,7 @@ class FileContents:
     def layout(path, cache):
         return content_layout(path, cache, CONTENT_FIELDS, ('vmemmap_base',), 'file_content_isf')
 
-    def entries(self, mapping):
+    def entries(self, mapping, errors=None):
         """Yield (page index, span pages, page pointer, exact XArray slot).
 
         Value entries (swap/shadow) and retry/zero markers are not RAM pointers.
@@ -46,39 +46,49 @@ class FileContents:
             count += 1
             if count > self.budget.nodes:
                 raise AnalysisError('File XArray entry limit')
-            if entry & 1:
-                yield index, 1 << (parent_shift or 0), None, source
-                continue
-            if entry & 3 == 2:
-                if entry < 4096:
-                    raise AnalysisError(f'XArray retry/zero/internal marker: {entry:#x}')
-                node = entry - 2
-                if node in seen:
-                    raise AnalysisError('File XArray cycle')
-                seen.add(node)
-                shift = a.value(node, 'xa_node', 'shift')
-                slots = l.field('xa_node', 'slots')['size'] // 8
-                if slots != 64 or shift > 60 or shift % 6 or (parent_shift is not None and shift >= parent_shift):
-                    raise AnalysisError('Unsupported/inconsistent XArray node')
-                if a.value(node, 'xa_node', 'array') != array or a.value(node, 'xa_node', 'parent') != parent:
-                    raise AnalysisError('File XArray parent/array backlink mismatch')
-                base = node + l.off('xa_node', 'slots')
-                values = struct.unpack('<64Q', self.r.read(base, 512))
-                children = []
-                for slot, value in enumerate(values):
-                    if not value:
-                        continue
-                    if value & 3 == 2 and value < 256:
-                        sibling = value >> 2
-                        if sibling >= slot or not values[sibling] or values[sibling] & 3:
-                            raise AnalysisError('Invalid XArray sibling')
-                        value = values[sibling]
-                    children.append((value, index + (slot << shift), shift, node, base + slot * 8))
-                todo.extend(reversed(children))
-            else:
-                if entry & 3:
-                    raise AnalysisError('Tagged file page pointer')
-                yield index, 1 << (parent_shift or 0), entry, source
+            try:
+                if entry & 1:
+                    yield index, 1 << (parent_shift or 0), None, source
+                    continue
+                if entry & 3 == 2:
+                    if entry < 4096:
+                        raise AnalysisError(f'XArray retry/zero/internal marker: {entry:#x}')
+                    node = entry - 2
+                    if node in seen:
+                        raise AnalysisError('File XArray cycle')
+                    seen.add(node)
+                    shift = a.value(node, 'xa_node', 'shift')
+                    slots = l.field('xa_node', 'slots')['size'] // 8
+                    if slots != 64 or shift > 60 or shift % 6 or (parent_shift is not None and shift >= parent_shift):
+                        raise AnalysisError('Unsupported/inconsistent XArray node')
+                    if a.value(node, 'xa_node', 'array') != array or a.value(node, 'xa_node', 'parent') != parent:
+                        raise AnalysisError('File XArray parent/array backlink mismatch')
+                    base = node + l.off('xa_node', 'slots')
+                    values = struct.unpack('<64Q', self.r.read(base, 512))
+                    children = []
+                    for slot, value in enumerate(values):
+                        if not value:
+                            continue
+                        if value & 3 == 2 and value < 256:
+                            sibling = value >> 2
+                            # Value entries use bit 0 and may also have bit 1 set.
+                            # Only the low-bit pattern 10 denotes an internal entry.
+                            if sibling >= slot or not values[sibling] or (values[sibling] & 3) == 2:
+                                if errors is None:
+                                    raise AnalysisError('Invalid XArray sibling')
+                                errors.append(f'Invalid XArray sibling at {base + slot * 8:#x}, slot {slot}')
+                                continue
+                            value = values[sibling]
+                        children.append((value, index + (slot << shift), shift, node, base + slot * 8))
+                    todo.extend(reversed(children))
+                else:
+                    if entry & 3:
+                        raise AnalysisError('Tagged file page pointer')
+                    yield index, 1 << (parent_shift or 0), entry, source
+            except AnalysisError as exc:
+                if errors is None:
+                    raise
+                errors.append(f'File XArray branch at {source:#x}, index {index}: {exc}')
 
     def recover(self, mapping, inode, size, file_addresses):
         capture = ContentCapture(self.r, self.budget)
@@ -93,9 +103,10 @@ class FileContents:
                 raise AnalysisError('File mapping host backlink mismatch')
             entries = []
             try:
-                for item in self.entries(mapping):
+                errors_before = len(capture.errors)
+                for item in self.entries(mapping, capture.errors):
                     entries.append(item)
-                out['tree_complete'] = True
+                out['tree_complete'] = len(capture.errors) == errors_before
             except AnalysisError as exc:
                 capture.errors.append(str(exc))
             # Merge adjacent sibling spans of the same folio before validating index.

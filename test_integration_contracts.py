@@ -86,6 +86,22 @@ class CaptureContractTests(unittest.TestCase):
         self.assertEqual(profile['basis'], 'unreviewed_release')
         self.assertEqual(file_mode_profile('Linux version 7.0.0-42-generic #42')['fmode_backing'], 1 << 24)
 
+    def test_exact_aws_file_mode_profile_does_not_enable_unknown_builds(self):
+        profile = file_mode_profile('Linux version 7.0.0-1014-aws #14~24.04.1-Ubuntu')
+        self.assertEqual(profile['fmode_backing'], 1 << 24)
+        self.assertEqual(profile['basis'], 'exact_vendor_header_review')
+        self.assertIn('2eba02bd3e49190b', profile['reference'])
+        self.assertIsNone(file_mode_profile('Linux version 7.0.0-1015-aws #15')['fmode_backing'])
+
+    def test_file_mode_stable_backport_boundary_and_reviewed_absent_flag(self):
+        for release in ('6.12.104', '6.12.104-example'):
+            self.assertEqual(file_mode_profile('Linux version '+release+' #1')['fmode_backing'], 1 << 25)
+        for release in ('6.12.105', '6.12.107+deb13-cloud-amd64', '6.12.113-138.209.amzn2023.x86_64'):
+            profile = file_mode_profile('Linux version '+release+' #1')
+            self.assertEqual(profile['fmode_backing'], 1 << 24)
+            self.assertEqual(profile['basis'], 'upstream_stable_backport_rule')
+        self.assertEqual(file_mode_profile('Linux version 6.1.189-236.400.amzn2023.x86_64 #1')['fmode_backing'], 0)
+
     def test_poddump_core_requires_complete_row_and_coverage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

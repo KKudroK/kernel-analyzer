@@ -16,6 +16,7 @@ peek into user-space process memory:
 """
 from __future__ import annotations
 
+from kernel_analyzer.common.limits import PEEK_LIMITS, add_limits, selected
 import argparse
 import hashlib
 import json
@@ -28,8 +29,10 @@ from typing import Any
 
 from kernel_analyzer.common.core_reader import CoreIndex, CoreProcessEntry
 from kernel_analyzer.common.provenance import resolve_case_paths
+from kernel_analyzer.common.output import write_text_new
 from kernel_analyzer.forensics.isolation import decode_notable_caps
 from kernel_analyzer.forensics.shared import (
+    address_space_groups,
     FD_FIELDS, Issues, PATH_FIELDS, SYMBOLS, find_task,
     merge_fields, open_capture, path_name, source_metadata, task_threads,
 )
@@ -114,13 +117,13 @@ MAX_SYSCALL_PEEK_BYTES = 512
 
 def is_secret_env(key: str, value: str) -> bool:
     upper = key.upper()
-    if upper in SAFE_KEY_EXCEPTIONS:
-        return False
-    if SECRET_KEY_RE.search(upper):
-        return True
     if SECRET_VALUE_RE.match(value.strip()):
         return True
     if '://' in value and '@' in value and ':' in value.split('@', 1)[0].split('://', 1)[-1]:
+        return True
+    if upper not in SAFE_KEY_EXCEPTIONS and SECRET_KEY_RE.search(upper):
+        return True
+    if mask_inline_secrets(value) != value:
         return True
     return False
 
@@ -133,8 +136,12 @@ def mask_env_value(key: str, value: str) -> tuple[str, bool]:
 
 def mask_inline_secrets(text: str) -> str:
     """Mask inline Bearer/JWT/URL credentials in command lines or buffer previews."""
+    text = re.sub(r'(?i)([a-z][a-z0-9+.-]*://[^\s/@:]+:)([^\s/@]+)(@)',
+                  lambda m: m.group(1) + f'<masked:len={len(m.group(2))}>' + m.group(3), text)
+    text = re.sub(r'(?i)(\b(?:authorization\s*:\s*(?:bearer|basic)\s+|bearer\s+))([^\s"\'&]+)',
+                  lambda m: m.group(1) + f'<masked:len={len(m.group(2))}>', text)
     masked = re.sub(
-        r'(?i)(\b(?:password|passwd|secret|token|apikey|api_key|authorization|bearer)\s*[=:]\s*)([^\s"\'&]+)',
+        r'(?i)(\b(?:password|passwd|secret|token|apikey|api_key)\s*(?:[=:]\s*|\s+))([^\s"\'&]+)',
         lambda m: m.group(1) + f'<masked:len={len(m.group(2))}>',
         text,
     )
@@ -144,6 +151,22 @@ def mask_inline_secrets(text: str) -> str:
         masked,
     )
     return masked
+
+
+def mask_argv(parts: list[str]) -> list[str]:
+    output = []
+    hide_next = False
+    for part in parts:
+        output.append(f'<masked:len={len(part)}>' if hide_next else mask_inline_secrets(part))
+        hide_next = bool(re.fullmatch(r'--?[A-Za-z][\w-]*', part)
+                         and SECRET_KEY_RE.search(part.lstrip('-')))
+    return output
+
+
+def safe_hex_preview(raw: bytes, limit: int):
+    # Hex is reversible; masking only text would expose the same secret.
+    text = raw.decode('utf-8', 'replace')
+    return None if not raw or mask_inline_secrets(text) != text else raw[:limit].hex()
 
 
 def compare_entry_backing(executable: dict[str, Any], entry_vma: dict[str, Any]) -> dict[str, str]:
@@ -172,7 +195,8 @@ def compare_entry_backing(executable: dict[str, Any], entry_vma: dict[str, Any])
 
 
 class ProcessPeeker:
-    def __init__(self, reader, base_layout, rel_layout, core_index: CoreIndex | None = None):
+    def __init__(self, reader, base_layout, rel_layout, core_index: CoreIndex | None = None, limits=None):
+        self.limits = dict(PEEK_LIMITS, **(limits or {}))
         self.r = reader
         self.base = base_layout
         self.rel = rel_layout
@@ -180,8 +204,13 @@ class ProcessPeeker:
         self.issues = Issues()
 
     def _read_user_bytes(self, pgd_phys: int, core_entry: CoreProcessEntry | None,
-                         va: int, size: int, *, max_bytes: int = 4096) -> dict[str, Any]:
-        """Read user virtual range [va, va+size), trying kernel_dump first and poddump_core second."""
+                         va: int, size: int, *, max_bytes: int = 4096, record_errors: bool = True) -> dict[str, Any]:
+        """Select one capture's contiguous observation; never splice captures into a value."""
+        read_errors = []
+        def report(stage, error, **context):
+            read_errors.append({'stage': stage, 'error': str(error), **context})
+            if record_errors:
+                self.issues.issue(stage, error, **context)
         bounded = min(max(0, size), max_bytes)
         if not va or bounded == 0:
             return {'virtual_address': hex(va), 'requested_bytes': size, 'recovered_bytes': 0,
@@ -194,7 +223,7 @@ class ProcessPeeker:
         try:
             runs = list(walk_user_pages(self.r, pgd_phys, va, bounded))
         except AnalysisError as error:
-            self.issues.issue('walk_user_pages', error, virtual_address=hex(va), length=bounded)
+            report('walk_user_pages', error, virtual_address=hex(va), length=bounded)
             runs = [('page_table_error', va, None, bounded, None)]
 
         for status, run_va, pa, length, _flags in runs:
@@ -219,39 +248,6 @@ class ProcessPeeker:
                 except AnalysisError as error:
                     status = f'kernel_page_uncollected:{error}'
 
-            # Try PodDump Core fallback if available
-            if core_entry is not None:
-                try:
-                    core_raw, core_meta = core_entry.open_core().read_contiguous_prefix(run_va, length)
-                    if core_raw:
-                        if contiguous_ok:
-                            chunks.append(core_raw)
-                        first_ext = core_meta['extents'][0]
-                        extents.append({
-                            'offset': offset,
-                            'virtual_address': hex(run_va),
-                            'length': len(core_raw),
-                            'source': 'poddump_core',
-                            'core_file_offset': first_ext['core_file_offset'],
-                            'core_sha256': core_entry.sha256(),
-                            'sha256': hashlib.sha256(core_raw).hexdigest(),
-                            'kernel_page_status': status,
-                        })
-                        sources_used.add('poddump_core')
-                        if len(core_raw) == length:
-                            continue
-                        # Partial read inside this run
-                        contiguous_ok = False
-                        missing.append({
-                            'offset': offset + len(core_raw),
-                            'virtual_address': hex(run_va + len(core_raw)),
-                            'length': length - len(core_raw),
-                            'reason': 'not_in_core_pt_load',
-                        })
-                        continue
-                except Exception as core_exc:
-                    self.issues.issue('core_read', core_exc, virtual_address=hex(run_va), length=length)
-
             contiguous_ok = False
             missing.append({
                 'offset': offset,
@@ -261,8 +257,24 @@ class ProcessPeeker:
             })
 
         data = b''.join(chunks)
+        observations = [{'source': 'kernel_dump', 'contiguous_prefix_bytes': len(data),
+                         'extents': extents, 'missing_ranges': missing}]
+        if core_entry is not None and len(data) < bounded:
+            try:
+                core_raw, core_meta = core_entry.open_core().read_contiguous_prefix(va, bounded)
+                core_extents = [{**{key: value for key, value in extent.items() if key != 'data_hex'},
+                                 **core_entry.provenance(), 'source': 'poddump_core'}
+                                for extent in core_meta['extents']]
+                observations.append({'source': 'poddump_core', 'contiguous_prefix_bytes': len(core_raw),
+                    'extents': core_extents, 'missing_ranges': core_meta['missing_ranges'],
+                    'relation_to_kernel': 'separate_capture_exec_generation_not_established'})
+                if len(core_raw) > len(data):
+                    data, extents, missing = core_raw, core_extents, core_meta['missing_ranges']
+                    sources_used = {'poddump_core'}
+            except Exception as core_exc:
+                report('core_read', core_exc, virtual_address=hex(va), length=bounded)
         if missing or size > bounded:
-            self.issues.issue('user_memory_coverage', 'Requested user memory is incomplete',
+            report('user_memory_coverage', 'Requested user memory is incomplete',
                               virtual_address=hex(va), requested_bytes=size,
                               recovered_bytes=sum(e['length'] for e in extents),
                               missing_ranges=missing, truncated_by_budget=size > bounded)
@@ -281,12 +293,19 @@ class ProcessPeeker:
             'data': data,
             'extents': extents,
             'missing_ranges': missing,
+            'read_errors': read_errors,
+            'observations': observations,
         }
 
     def _read_cstring(self, pgd_phys: int, core_entry: CoreProcessEntry | None,
                       va: int, max_len: int = 512) -> dict[str, Any]:
-        res = self._read_user_bytes(pgd_phys, core_entry, va, max_len, max_bytes=max_len)
+        res = self._read_user_bytes(pgd_phys, core_entry, va, max_len, max_bytes=max_len, record_errors=False)
         raw = res['data']
+        if b'\0' not in raw:
+            for error in res.get('read_errors', []):
+                self.issues.issue(error['stage'], error['error'], **{k:v for k,v in error.items() if k not in ('stage','error')})
+            if raw:
+                self.issues.issue('cstring_termination', 'String terminator not observed within available bytes', virtual_address=hex(va), limit=max_len)
         if not raw:
             return {'virtual_address': hex(va), 'status': 'unavailable', 'source': res['source'],
                     'text': None, 'missing_ranges': res['missing_ranges']}
@@ -301,13 +320,14 @@ class ProcessPeeker:
             'length': len(body),
             'text': text,
             'extents': res['extents'],
+            'observations': res.get('observations', []),
         }
 
     def _collect_vmas(self, mm_addr: int, vdso_addr: int) -> list[dict[str, Any]]:
         tree = MapleTree(self.r, self.rel)
         vmas: list[dict[str, Any]] = []
         try:
-            for start, last, entry in tree.walk(mm_addr + self.rel.off('mm_struct', 'mm_mt'), limit=65536):
+            for start, last, entry in tree.walk(mm_addr + self.rel.off('mm_struct', 'mm_mt'), limit=65536, report_error=lambda error, entry: self.issues.issue('vma_branch', error, entry=hex(entry))):
                 vm_start = self.r.value(entry, 'vm_area_struct', 'vm_start')
                 vm_end = self.r.value(entry, 'vm_area_struct', 'vm_end')
                 vm_flags = self.r.value(entry, 'vm_area_struct', 'vm_flags')
@@ -353,7 +373,7 @@ class ProcessPeeker:
                     'file_path': file_path,
                     'file_pgoff': vm_pgoff,
                     'unlinked': unlinked,
-                    'is_anonymous_exec': bool((vm_flags & 4) and not vm_file and file_path != '[vdso]' and not (vm_flags & 0x000C0000)),
+                    'is_anonymous_exec': bool((vm_flags & 4) and not vm_file and file_path != '[vdso]'),
                 })
         except AnalysisError as error:
             self.issues.issue('vma_walk', error, mm_address=hex(mm_addr))
@@ -420,8 +440,11 @@ class ProcessPeeker:
         if not arg_start or arg_end <= arg_start:
             return {'status': 'empty_bounds', 'arg_start': hex(arg_start), 'arg_end': hex(arg_end), 'argv': []}
         declared = arg_end - arg_start
-        res = self._read_user_bytes(pgd_phys, core_entry, arg_start, declared, max_bytes=MAX_ARGV_BYTES)
+        res = self._read_user_bytes(pgd_phys, core_entry, arg_start, declared, max_bytes=self.limits["max_argv_bytes"])
         raw = res['data']
+        terminated = not raw or raw.endswith(b'\0')
+        if not terminated:
+            self.issues.issue('argv_termination', 'Final argument terminator was not captured', virtual_address=hex(arg_start))
         if not raw:
             return {
                 'status': 'uncollected',
@@ -433,15 +456,17 @@ class ProcessPeeker:
                 'missing_ranges': res['missing_ranges'],
             }
         parts = [p for p in raw.split(b'\0') if p]
-        argv = [mask_inline_secrets(p.decode('utf-8', 'replace')) for p in parts[:128]]
+        argv = mask_argv([p.decode('utf-8', 'replace') for p in parts])
         return {
-            'status': 'complete' if res['contiguous_prefix_bytes'] == declared else 'partial',
+            'status': 'complete' if res['contiguous_prefix_bytes'] == declared and terminated else 'partial',
             'arg_start': hex(arg_start),
             'arg_end': hex(arg_end),
             'declared_bytes': declared,
             'recovered_bytes': res['recovered_bytes'],
             'source': res['source'],
             'argv': argv,
+            'final_item_terminated': terminated,
+            'observations': res.get('observations', []),
             'cmdline': ' '.join(argv),
             'extents': res['extents'],
             'missing_ranges': res['missing_ranges'],
@@ -457,8 +482,11 @@ class ProcessPeeker:
         if not env_start or env_end <= env_start:
             return {'status': 'empty_bounds', 'env_start': hex(env_start), 'env_end': hex(env_end)}
         declared = env_end - env_start
-        res = self._read_user_bytes(pgd_phys, core_entry, env_start, declared, max_bytes=MAX_ENV_BYTES)
+        res = self._read_user_bytes(pgd_phys, core_entry, env_start, declared, max_bytes=self.limits["max_env_bytes"])
         raw = res['data']
+        terminated = not raw or raw.endswith(b'\0')
+        if not terminated:
+            self.issues.issue('environment_termination', 'Final environment terminator was not captured', virtual_address=hex(env_start))
         if not raw:
             return {
                 'status': 'uncollected',
@@ -493,16 +521,18 @@ class ProcessPeeker:
                 hijack_vars[key] = safe_val
             elif key in CONTEXT_ENV_KEYS or key.startswith(('KUBERNETES_', 'POD_', 'CONTAINER_', 'SSH_')):
                 context_vars[key] = safe_val
-            elif len(other_vars) < 64:
+            else:
                 other_vars[key] = safe_val
         return {
-            'status': 'complete' if res['contiguous_prefix_bytes'] == declared else 'partial',
+            'status': 'complete' if res['contiguous_prefix_bytes'] == declared and terminated else 'partial',
             'env_start': hex(env_start),
             'env_end': hex(env_end),
             'declared_bytes': declared,
             'recovered_bytes': res['recovered_bytes'],
             'source': res['source'],
             'total_parsed_count': total_parsed,
+            'final_item_terminated': terminated,
+            'observations': res.get('observations', []),
             'hijack_and_loader_vars': hijack_vars,
             'context_vars': context_vars,
             'other_vars': other_vars,
@@ -519,11 +549,14 @@ class ProcessPeeker:
     ) -> dict[str, Any]:
         try:
             stack = self.r.value(thread_addr, 'task_struct', 'stack')
-            if stack and 'init_stack' in self.rel.symbols and '__top_init_kernel_stack' in self.rel.symbols:
-                regs_offset = self.r.symbol('__top_init_kernel_stack') - self.r.symbol('init_stack')
-            else:
-                regs_offset = 0x4000 - self.rel.sizes.get('pt_regs', 0xA8)
-            if stack and 0 <= regs_offset <= 0x10000:
+            geometry = self.rel.data.get('stack_geometry', {})
+            regs_offset, stack_size = geometry.get('register_offset'), geometry.get('stack_size')
+            regs_size = self.rel.sizes.get('pt_regs')
+            if (not stack or type(stack_size) is not int or not 0 < stack_size <= 1024*1024
+                    or type(regs_offset) is not int or type(regs_size) is not int
+                    or not 0 <= regs_offset <= stack_size - regs_size):
+                raise AnalysisError('No verified kernel stack/register boundary')
+            if stack:
                 cfa = stack + regs_offset
                 raw_regs = {
                     name: self.r.value(cfa, 'pt_regs', name)
@@ -541,6 +574,7 @@ class ProcessPeeker:
                             decoded_args = syscall_arguments(number, raw_regs)
                     return {
                         'register_source': 'kernel_stack_pt_regs',
+                        'stack_boundary_basis': geometry.get('basis'),
                         'ip': raw_regs['ip'],
                         'sp': raw_regs['sp'],
                         'orig_ax': number,
@@ -548,12 +582,12 @@ class ProcessPeeker:
                         'syscall_status': syscall_status,
                         'syscall_arguments': decoded_args,
                     }
-        except AnalysisError:
-            pass
+        except AnalysisError as error:
+            self.issues.issue('thread_registers', error, tid=tid, task_address=hex(thread_addr))
 
         if core_notes:
             for th in core_notes.get('threads', []):
-                if th.get('tid') == tid or (len(core_notes.get('threads', [])) == 1):
+                if th.get('tid') == tid:
                     regs = th.get('registers') or {}
                     ip = int(regs['ip'], 16) if regs.get('ip') else 0
                     sp = int(regs['sp'], 16) if regs.get('sp') else 0
@@ -566,7 +600,10 @@ class ProcessPeeker:
                     syscall_name = None
                     syscall_status = 'core_nt_prstatus'
                     decoded_args = {}
-                    if orig_ax in SYSCALLS:
+                    native_abi = raw_regs.get('cs') == 0x33
+                    if not native_abi:
+                        syscall_status = 'core_registers_abi_unverified'
+                    if native_abi and orig_ax in SYSCALLS:
                         syscall_name = SYSCALLS[orig_ax][0]
                         syscall_status = 'core_saved_number_known_call_path_unverified'
                         if orig_ax in SYSCALL_ARGUMENTS and len(raw_regs) >= 9:
@@ -593,12 +630,14 @@ class ProcessPeeker:
 
     def _inspect_threads(self, task_addr: int, pid: int, mm_addr: int, pgd_phys: int,
                          vmas: list[dict[str, Any]], layout_bounds: dict[str, int],
-                         core_entry: CoreProcessEntry | None) -> list[dict[str, Any]]:
+                         core_entry: CoreProcessEntry | None, thread_records=None) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         core_notes = None
         if core_entry is not None:
             try:
                 core_notes = core_entry.open_core().read_notes()
+                for issue in core_notes.get('issues', []):
+                    self.issues.issue('core_notes', issue.get('reason', 'Invalid Core note'), pid=pid, note=issue)
             except Exception as exc:
                 self.issues.issue('core_notes', exc, pid=pid)
 
@@ -607,8 +646,8 @@ class ProcessPeeker:
         arg_lo = layout_bounds.get('arg_start', 0)
         env_hi = layout_bounds.get('env_end', 0)
 
-        threads = list(task_threads(self.r, self.rel, task_addr, pid, self.issues, limit=32))
-        for thread_addr, tid in threads[:32]:
+        threads = thread_records if thread_records is not None else list(task_threads(self.r, self.rel, task_addr, pid, self.issues, limit=self.limits["max_threads"]))
+        for thread_addr, tid in threads:
             t = self._extract_thread_registers(thread_addr, tid, core_notes)
             ip = t['ip']
             sp = t['sp']
@@ -634,7 +673,7 @@ class ProcessPeeker:
 
             stack_peek = None
             if sp:
-                stack_res = self._read_user_bytes(pgd_phys, core_entry, sp, MAX_STACK_WORDS * 8, max_bytes=MAX_STACK_WORDS * 8)
+                stack_res = self._read_user_bytes(pgd_phys, core_entry, sp, self.limits["max_stack_words"] * 8, max_bytes=self.limits["max_stack_words"] * 8)
                 raw_stack = stack_res['data']
                 return_candidates: list[dict[str, Any]] = []
                 pointer_slots: list[dict[str, Any]] = []
@@ -704,8 +743,8 @@ class ProcessPeeker:
                         })
                     elif role == 'buffer':
                         req_count = args.get('count')
-                        peek_len = min(int(req_count) if isinstance(req_count, int) and req_count > 0 else 256, MAX_SYSCALL_PEEK_BYTES)
-                        buf_res = self._read_user_bytes(pgd_phys, core_entry, ptr, peek_len, max_bytes=MAX_SYSCALL_PEEK_BYTES)
+                        peek_len = min(int(req_count) if isinstance(req_count, int) and req_count > 0 else 256, self.limits["max_syscall_peek_bytes"])
+                        buf_res = self._read_user_bytes(pgd_phys, core_entry, ptr, peek_len, max_bytes=self.limits["max_syscall_peek_bytes"])
                         raw_buf = buf_res['data']
                         text_preview = None
                         if raw_buf:
@@ -723,7 +762,7 @@ class ProcessPeeker:
                             'examined_bytes': peek_len,
                             'recovered_bytes': buf_res['recovered_bytes'],
                             'source': buf_res['source'],
-                            'preview_hex': raw_buf[:128].hex() if raw_buf else None,
+                            'preview_hex': safe_hex_preview(raw_buf, 128),
                             'preview_text_utf8': text_preview,
                         })
                     elif role == 'iovec':
@@ -738,7 +777,7 @@ class ProcessPeeker:
                                 sub = self._read_user_bytes(pgd_phys, core_entry, iov_base, min(iov_len, 128), max_bytes=128)
                                 seg_entry['source'] = sub['source']
                                 seg_entry['recovered_bytes'] = sub['recovered_bytes']
-                                seg_entry['preview_hex'] = sub['data'][:64].hex() if sub['data'] else None
+                                seg_entry['preview_hex'] = safe_hex_preview(sub['data'], 64)
                                 if sub['data']:
                                     try:
                                         txt = sub['data'].decode('utf-8')
@@ -758,6 +797,8 @@ class ProcessPeeker:
 
             results.append({
                 'tid': tid,
+                'task_address': hex(thread_addr),
+                'mm_address': hex(mm_addr),
                 'register_source': t.get('register_source'),
                 'syscall_name': syscall_name,
                 'syscall_status': syscall_status,
@@ -768,6 +809,28 @@ class ProcessPeeker:
         return results
 
     def analyze_process(self, task_addr: int, pid: int) -> dict[str, Any]:
+        groups = address_space_groups(self.r, self.rel, task_addr, pid, self.issues,
+                                      limit=self.limits['max_threads'])
+        results = []
+        for mm, owners in groups.items():
+            try:
+                result = self._analyze_address_space(owners[0][0], pid, thread_records=owners,
+                                                     allow_core=any(task == task_addr for task, _ in owners))
+            except AnalysisError as error:
+                self.issues.issue('address_space', error, mm_address=hex(mm))
+                result = {'mm_address': hex(mm) if mm else None, 'status': 'unavailable',
+                          'analysis_complete': False}
+            result['thread_owners'] = [{'task_address': hex(task), 'tid': tid} for task, tid in owners]
+            results.append(result)
+        primary = dict(results[0]) if results else {'status': 'unavailable'}
+        primary.update(pid=pid, task_address=hex(task_addr), address_spaces=results,
+                       summary_scope='leader_execution_identity_and_all_observed_thread_address_spaces')
+        primary['thread_peeks'] = [thread for result in results for thread in result.get('thread_peeks', [])]
+        primary['analysis_complete'] = bool(results) and all(result.get('analysis_complete') for result in results) and self.issues.error_count == 0
+        primary.update(error_count=self.issues.error_count, errors=self.issues.errors)
+        return primary
+
+    def _analyze_address_space(self, task_addr: int, pid: int, *, thread_records=None, allow_core=True) -> dict[str, Any]:
         comm = self.r.base.comm(task_addr)
         mm_addr = self.r.value(task_addr, 'task_struct', 'mm')
 
@@ -775,12 +838,12 @@ class ProcessPeeker:
         if self.base.has('task_struct', 'start_boottime'):
             try:
                 start_boottime = self.r.base.u64(task_addr + self.base.off('task_struct', 'start_boottime'))
-            except AnalysisError:
-                pass
+            except AnalysisError as error:
+                self.issues.issue('process_start_identity', error, pid=pid, task_address=hex(task_addr))
 
         core_entry = None
         core_match_status = 'not_configured'
-        if self.core_index is not None:
+        if self.core_index is not None and allow_core:
             core_entry, err = self.core_index.match_process(pid, start_boottime)
             core_match_status = 'matched' if core_entry is not None else (err or 'not_found')
 
@@ -803,7 +866,8 @@ class ProcessPeeker:
         if self.rel.has('mm_struct', 'context.vdso'):
             try:
                 vdso_addr = self.r.value(mm_addr, 'mm_struct', 'context.vdso')
-            except AnalysisError:
+            except AnalysisError as error:
+                self.issues.issue('vdso_address', error, pid=pid, mm_address=hex(mm_addr))
                 vdso_addr = 0
 
         vmas = self._collect_vmas(mm_addr, vdso_addr)
@@ -814,11 +878,11 @@ class ProcessPeeker:
             if self.rel.has('mm_struct', field):
                 try:
                     layout_bounds[field] = self.r.value(mm_addr, 'mm_struct', field)
-                except AnalysisError:
-                    pass
+                except AnalysisError as error:
+                    self.issues.issue('mm_layout_field', error, mm_address=hex(mm_addr), field=field)
 
         # Read exe_file
-        exe_info: dict[str, Any] = {'file_address': None, 'inode_address': None, 'path': None, 'inode': None, 'unlinked': False}
+        exe_info: dict[str, Any] = {'file_address': None, 'inode_address': None, 'path': None, 'inode': None, 'unlinked': None}
         if self.rel.has('mm_struct', 'exe_file'):
             try:
                 exe_file = self.r.value(mm_addr, 'mm_struct', 'exe_file')
@@ -901,7 +965,7 @@ class ProcessPeeker:
                 'entry_vma': entry_vma,
             })
 
-        thread_peeks = self._inspect_threads(task_addr, pid, mm_addr, pgd_phys, vmas, layout_bounds, core_entry)
+        thread_peeks = self._inspect_threads(task_addr, pid, mm_addr, pgd_phys, vmas, layout_bounds, core_entry, thread_records)
 
         return {
             'pid': pid,
@@ -942,22 +1006,24 @@ def main(argv=None):
                         help='Optional PodDump directory, manifest.json, or .core file')
     parser.add_argument('--json', action='store_true', help='Output JSON to stdout')
     parser.add_argument('--output', type=Path, help='Output JSON path')
+    add_limits(parser, PEEK_LIMITS)
     args = parser.parse_args(argv)
     case = resolve_case_paths(case=args.case, symbols=args.symbols, dump=args.dump, isf=args.isf)
 
     lime, base_layout, rel_layout, reader = open_capture(case['dump'], case['isf'], REQUIRED_FIELDS, symbols=PEEK_SYMBOLS)
     try:
         core_index = CoreIndex.from_paths(args.core_dir, case_dir=case.get('case')) if args.core_dir or case.get('case') else None
-        peeker = ProcessPeeker(reader, base_layout, rel_layout, core_index=core_index)
+        peeker = ProcessPeeker(reader, base_layout, rel_layout, core_index=core_index, limits=selected(args, PEEK_LIMITS))
         task_addr = find_task(reader, base_layout, args.pid, peeker.issues)
         if not task_addr:
             print(f'Error: PID {args.pid} not found.', file=sys.stderr)
             return 1
         result = peeker.analyze_process(task_addr, args.pid)
+        result['analysis_limits'] = peeker.limits
         result['source'] = source_metadata(case['dump'], case['isf'], reader, __file__)
         out = json.dumps(result, indent=2, ensure_ascii=False)
         if args.output:
-            args.output.write_text(out + '\n', encoding='utf-8')
+            write_text_new(args.output, out + '\n')
         else:
             print(out)
         return 0 if result['analysis_complete'] else 2
