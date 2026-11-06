@@ -96,6 +96,7 @@ class PageWalker:
 
 def discover_tasks(backend, limit):
     tasks, issues, seen = [], [], set()
+    issue_start = len(getattr(backend, "issues", []))
     backend.recovery_mm_owners = {}
     try:
         for leader in backend.iter_tasks(limit):
@@ -117,6 +118,10 @@ def discover_tasks(backend, limit):
                 issues.append({"task_address": hex(leader.vol.offset), "error": str(exc)})
     except backend.errors as exc:
         issues.append({"stage": "task_list", "error": str(exc)})
+    # iter_tasks records damaged links and traversal limits instead of raising,
+    # so that a reverse walk can retain other reachable tasks. Preserve those
+    # diagnostics before inventory resets backend.issues for each address space.
+    issues.extend(dict(issue) for issue in getattr(backend, "issues", [])[issue_start:])
     return tasks, issues, len(seen)
 
 
