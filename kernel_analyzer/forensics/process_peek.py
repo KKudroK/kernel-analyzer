@@ -35,7 +35,7 @@ from kernel_analyzer.forensics.shared import (
 )
 from kernel_analyzer.relations.analysis_contracts import SYSCALLS
 from kernel_analyzer.relations.kernel_io import AnalysisError
-from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, MapleTree, walk_user_pages
+from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, walk_vma_ranges, walk_user_pages
 from kernel_analyzer.relations.process_activity import (
     ACTIVITY_FIELDS, SYMBOLS as ACTIVITY_SYMBOLS, SYSCALL_ARGUMENTS, syscall_arguments,
 )
@@ -304,10 +304,9 @@ class ProcessPeeker:
         }
 
     def _collect_vmas(self, mm_addr: int, vdso_addr: int) -> list[dict[str, Any]]:
-        tree = MapleTree(self.r, self.rel)
         vmas: list[dict[str, Any]] = []
         try:
-            for start, last, entry in tree.walk(mm_addr + self.rel.off('mm_struct', 'mm_mt'), limit=65536):
+            for start, last, entry in walk_vma_ranges(self.r, self.rel, mm_addr, limit=65536):
                 vm_start = self.r.value(entry, 'vm_area_struct', 'vm_start')
                 vm_end = self.r.value(entry, 'vm_area_struct', 'vm_end')
                 vm_flags = self.r.value(entry, 'vm_area_struct', 'vm_flags')

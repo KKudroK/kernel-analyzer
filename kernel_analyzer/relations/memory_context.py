@@ -150,6 +150,8 @@ def mapping_permissions(flags):
     return {'read': bool(flags & 1), 'write': bool(flags & 2), 'execute': bool(flags & 4)}
 
 def walk_vmas(reader, layout, read_value, report_error, max_nodes, mm, meta):
+    if not layout.has('mm_struct', 'mm_mt.ma_root'):
+        return walk_legacy_vmas(layout, read_value, report_error, max_nodes, mm, meta)
     root = read_value(mm, 'mm_struct', 'mm_mt.ma_root')
     todo, seen, found = [(root, 0, bool(root & 2), 0, (1 << 64) - 1)], set(), []
     while todo:
@@ -212,11 +214,50 @@ def walk_vmas(reader, layout, read_value, report_error, max_nodes, mm, meta):
     return found
 
 
+def walk_legacy_vmas(layout, read_value, report_error, max_nodes, mm, meta):
+    """Read the pre-Maple VMA list using this capture's exact ISF fields."""
+    if not layout.has('mm_struct', 'mmap') or not layout.has('vm_area_struct', 'vm_next'):
+        raise AnalysisError('ISF has neither a Maple VMA tree nor a legacy VMA list')
+    entry = read_value(mm, 'mm_struct', 'mmap')
+    seen, found, previous = set(), [], 0
+    while entry:
+        if entry < PAGE or entry & 7 or entry in seen or len(seen) >= max_nodes:
+            raise AnalysisError('Legacy VMA invalid pointer/cycle/node limit')
+        seen.add(entry)
+        if read_value(entry, 'vm_area_struct', 'vm_mm') != mm:
+            raise AnalysisError('Legacy VMA mm backlink mismatch')
+        if layout.has('vm_area_struct', 'vm_prev') and read_value(entry, 'vm_area_struct', 'vm_prev') != previous:
+            raise AnalysisError('Legacy VMA previous backlink mismatch')
+        start, end, flags, file, pgoff = (read_value(entry, 'vm_area_struct', name)
+            for name in ('vm_start', 'vm_end', 'vm_flags', 'vm_file', 'vm_pgoff'))
+        if start >= end or start % PAGE or end % PAGE or (found and found[-1]['end'] > start):
+            raise AnalysisError('Legacy VMA invalid/overlapping interval')
+        found.append({'address': entry, 'start': start, 'end': end,
+                      'flags': flags, 'file': file, 'file_page_offset': pgoff})
+        previous, entry = entry, read_value(entry, 'vm_area_struct', 'vm_next')
+    if layout.has('mm_struct', 'map_count') and read_value(mm, 'mm_struct', 'map_count') != len(found):
+        report_error('vma_count', 'Legacy VMA count differs from mm.map_count', meta)
+    return found
+
+
+def walk_vma_ranges(reader, layout, mm, limit=65536):
+    """Provide the same inclusive range tuples for both kernel VMA indexes."""
+    if layout.has('mm_struct', 'mm_mt.ma_root'):
+        yield from MapleTree(reader, layout).walk(mm + layout.off('mm_struct', 'mm_mt'), limit=limit)
+        return
+
+    def fail(scope, message, metadata):
+        raise AnalysisError(message)
+
+    for vma in walk_legacy_vmas(layout, reader.value, fail, limit, mm, {}):
+        yield vma['start'], vma['end'] - 1, vma['address']
+
+
 # ---- Memory symbol layout ----
 
 FIELDS = {
-    'task_struct': 'mm', 'mm_struct': 'mm_mt mm_mt.ma_root pgd map_count',
-    'vm_area_struct': 'vm_mm vm_start vm_end vm_flags vm_file vm_pgoff',
+    'task_struct': 'mm', 'mm_struct': 'mm_mt mm_mt.ma_root mmap pgd map_count',
+    'vm_area_struct': 'vm_mm vm_start vm_end vm_flags vm_file vm_pgoff vm_next vm_prev',
     'maple_node': 'parent slot mr64.slot mr64.pivot mr64.meta.end ma64.slot ma64.pivot ma64.meta.end',
 }
 
@@ -337,7 +378,7 @@ SYMBOLS = ('empty_zero_page', 'huge_zero_pfn', 'sme_me_mask')
 class MemoryLayout:
     @staticmethod
     def load(path, cache, compiler):
-        key = {'source': identity.file_identity(path), 'memory_layout': 2}
+        key = {'source': identity.file_identity(path), 'memory_layout': 3}
         data = cache.get('memory_isf', key)
         if data:
             return compiler(data), True

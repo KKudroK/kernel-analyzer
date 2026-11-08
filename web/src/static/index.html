@@ -5,7 +5,7 @@
   <title>KKudroK · Kernel Investigation</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%234a8334'/%3E%3Cpath d='m9 8 8 8-8 8M19 24h6' stroke='white' fill='none' stroke-width='3'/%3E%3C/svg%3E">
   <link rel="preload" href="/fonts/pretendard_variable.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/console_app.css"><link rel="stylesheet" href="/readable_theme.css"><link rel="stylesheet" href="/attack_panel.css"><link rel="stylesheet" href="/memfd_panel.css"><script src="/ui_icons.js" defer></script><script src="/console_workspace.js" defer></script><script src="/attack_panel.js" defer></script><script src="/memfd_panel.js" defer></script><script src="/app.js" defer></script>
+  <link rel="stylesheet" href="/console_app.css"><link rel="stylesheet" href="/readable_theme.css"><link rel="stylesheet" href="/attack_panel.css"><link rel="stylesheet" href="/memfd_panel.css"><script src="/ui_icons.js" defer></script><script src="/console_workspace.js" defer></script><script src="/attack_panel.js" defer></script><script src="/memfd_panel.js" defer></script><link rel="stylesheet" href="/vendor/xterm/xterm.css"><link rel="stylesheet" href="/terminal_panel.css"><script src="/vendor/xterm/xterm.js" defer></script><script src="/vendor/xterm/addon_search.js" defer></script><script src="/terminal_panel.js" defer></script><script src="/app.js" defer></script>
 </head>
 <body>
 <header class="topbar"><a class="brand" href="#overview"><span class="brand-mark">›_</span>KKudroK</a><span class="product-name">Kernel Workspace</span><div class="active-case"><span class="case-dot"></span><strong id="active-case">수집본</strong><span>커널 분석</span></div><div class="top-right"><span class="connection-dot"></span>로컬<span class="divider"></span><button id="input-top">＋ 새 분석</button></div></header>
@@ -24,6 +24,7 @@
       <a href="#memory" data-view="memory"><span class="nav-icon">▥</span>메모리 구간<span class="nav-count" data-count="memory"></span></a>
       <a href="#execution" data-view="execution"><span class="nav-icon">▷</span>실행·추적 관계<span class="nav-count" data-count="execution"></span></a>
       <a href="#pending" data-view="pending"><span class="nav-icon">⇥</span>전달·등록 자원<span class="nav-count" data-count="pending"></span></a>
+      <a href="#terminal" data-view="terminal"><span class="nav-icon">›_</span>터미널 복구</a>
       <a href="#forensic" data-view="forensic"><span class="nav-icon">▧</span>공격 분석</a>
       <div class="nav-label">복구와 근거</div>
       <a href="#catalog" data-view="catalog"><span class="nav-icon">▱</span>파일 복구 목록</a>

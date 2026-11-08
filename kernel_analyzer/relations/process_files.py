@@ -15,8 +15,18 @@ from kernel_analyzer.relations.memory_context import mapping_permissions
 CONTENT_FIELDS = {
     'address_space': 'host i_pages nrpages', 'xarray': 'xa_head',
     'xa_node': 'shift slots parent array',
-    'folio': 'mapping index _nr_pages _folio_nr_pages flags flags.f', 'page': '',
+    'folio': 'mapping index _nr_pages _folio_nr_pages flags flags.f',
+    'page': 'mapping index flags flags.f',
 }
+
+
+def cache_page_type(layout):
+    """Choose the page-cache object actually described by this kernel's ISF."""
+    if layout.has('folio', 'mapping') and layout.has('folio', 'index'):
+        return 'folio'
+    if layout.has('page', 'mapping') and layout.has('page', 'index'):
+        return 'page'
+    raise AnalysisError('ISF has neither folio nor legacy page-cache mapping/index fields')
 
 
 class FileContents:
@@ -116,12 +126,16 @@ class FileContents:
                 if page is None:
                     out['unrecovered_ranges'].append({**meta, 'status': 'xarray_value_not_resident'})
                     continue
-                meta['folio_address'] = hex(page)
+                page_type = cache_page_type(self.l)
+                address_key = 'folio_address' if page_type == 'folio' else 'page_address'
+                meta[address_key] = hex(page)
+                if page_type == 'page':
+                    meta['memory_object_type'] = 'page'
                 out['pages'].append(meta)
                 try:
-                    if self.a.value(page, 'folio', 'mapping') != mapping or self.a.value(page, 'folio', 'index') != index:
-                        raise AnalysisError('Folio mapping/index mismatch')
-                    flags = self.a.value(page, 'folio', 'flags.f' if self.l.has('folio', 'flags.f') else 'flags')
+                    if self.a.value(page, page_type, 'mapping') != mapping or self.a.value(page, page_type, 'index') != index:
+                        raise AnalysisError('File page mapping/index mismatch')
+                    flags = self.a.value(page, page_type, 'flags.f' if self.l.has(page_type, 'flags.f') else 'flags')
                     meta['flags'] = flags
                     flag_bits = self.l.data.get('pageflags', {})
                     for name in ('PG_uptodate', 'PG_dirty', 'PG_writeback', 'PG_locked'):
@@ -129,12 +143,14 @@ class FileContents:
                     # Preserve observed memory bytes; validity as file contents
                     # remains separate when the kernel has not marked it uptodate.
                     if pages > 1:
+                        if page_type == 'page':
+                            raise AnalysisError('Legacy compound page-cache spans are not supported')
                         size_field = '_nr_pages' if self.l.has('folio', '_nr_pages') else '_folio_nr_pages'
                         if self.a.value(page, 'folio', size_field) != pages:
                             raise AnalysisError('Folio size differs from XArray span')
                     first = len(capture.extents)
                     capture.read(page_physical(self.r, self.a, page), length, offset,
-                                 physical=True, folio_address=hex(page))
+                                 physical=True, **{address_key: hex(page)})
                     absent = [e for e in capture.extents[first:] if e['status'] == 'not_collected']
                     if absent:
                         # The page row already stores file offset/length/folio.

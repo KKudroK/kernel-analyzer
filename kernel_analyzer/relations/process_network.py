@@ -146,6 +146,11 @@ class SocketContents:
                 out.update(source_port=src, destination_port=dst, udp_length=udp_length)
             out.update(skb_length=length, consumed_prefix_bytes=start, payload_length=end - start)
             for off, n, address, physical, source in self.pieces(skb):
+                if start > 0:
+                    clo, chi = max(0, off), min(start, off + n)
+                    if chi > clo:
+                        capture.read(address + clo - off, chi - clo, clo, physical=physical,
+                                     queue=role + '_consumed_prefix', packet_address=hex(skb), **source)
                 lo, hi = max(start, off), min(end, off + n)
                 if hi > lo:
                     capture.read(address + lo - off, hi - lo, lo - start, physical=physical,
@@ -171,6 +176,8 @@ class SocketContents:
             return {**out, **capture.result(), 'status': 'unsupported_socket_layout'}
         try:
             queues = [('receive_unread', sk + self.l.off('sock', 'sk_receive_queue'), False)]
+            if unix and self.l.has('sock', 'sk_write_queue'):
+                queues.append(('send_queue', sk + self.l.off('sock', 'sk_write_queue'), False))
             if tcp:
                 out['sequences'] = {f: self.a.value(sk, 'tcp_sock', f)
                     for f in ('copied_seq', 'rcv_nxt', 'snd_una', 'snd_nxt', 'write_seq')}
@@ -429,6 +436,25 @@ class SocketRelations:
             elif family == 1:
                 result['protocol'], result['state'] = 'unix', str(state)
                 result['peer_sk_address'] = hex(r.value(sk, 'unix_sock', 'peer'))
+                if l.has('sock', 'sk_peer_pid') and l.has('pid', 'numbers') and l.has('upid', 'nr'):
+                    try:
+                        pid_ptr = r.value(sk, 'sock', 'sk_peer_pid')
+                        result['peer_pid'] = r.value(pid_ptr + l.off('pid', 'numbers'), 'upid', 'nr') if pid_ptr else None
+                    except AnalysisError:
+                        result['peer_pid'] = None
+                if l.has('sock', 'sk_peer_cred') and l.has('cred', 'uid.val'):
+                    try:
+                        cred_ptr = r.value(sk, 'sock', 'sk_peer_cred')
+                        if cred_ptr:
+                            result['peer_cred'] = {
+                                'cred_address': hex(cred_ptr),
+                                'uid': r.value(cred_ptr, 'cred', 'uid.val'),
+                                'gid': r.value(cred_ptr, 'cred', 'gid.val') if l.has('cred', 'gid.val') else None,
+                                'euid': r.value(cred_ptr, 'cred', 'euid.val') if l.has('cred', 'euid.val') else None,
+                                'egid': r.value(cred_ptr, 'cred', 'egid.val') if l.has('cred', 'egid.val') else None,
+                            }
+                    except AnalysisError:
+                        pass
                 address = r.value(sk, 'unix_sock', 'addr')
                 if address:
                     length = r.value(address, 'unix_address', 'len')

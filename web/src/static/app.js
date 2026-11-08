@@ -18,6 +18,7 @@ const views={
  memory:['메모리 구간','현재 주소 공간의 접근 권한, 파일 매핑, 보유 프로세스를 확인합니다.'],
  execution:['실행·추적 관계','실행 가능한 메모리 구간과 관측된 ptrace 관계를 확인합니다.'],
  pending:['전달·등록 자원','UNIX 전달 대기 파일과 io_uring 등록 파일을 확인합니다.'],
+ terminal:['터미널 복구','입출력과 남은 화면을 복구하고 원본 바이트를 확인합니다.'],
  forensic:['공격 분석','의심 프로세스에서 변경 영역과 연결된 접근 근거를 따라갑니다.'],
  catalog:['파일 복구 목록','노드 전체의 커널 파일 목록과 매핑에서 확인한 복구 가능 구간입니다.'],
  issues:['수집 범위·오류','읽기 실패와 부분 누락을 원래 분석 결과에서 확인합니다.'],
@@ -37,7 +38,7 @@ function tree(value,key='',depth=0){
  if(!entries.length)return `<div class="json-leaf"><span class="json-key">${E(label[key]||key)}</span><span class="data-empty">${isArray?'관측 항목 없음 []':'빈 항목 {}'}</span></div>`;
  return `<details ${depth===0?'open':''}><summary>${E(label[key]||key||'관측값')} <span class="muted">${isArray?'['+entries.length+']':'{'+entries.length+'}'}</span></summary>${entries.map(([k,v])=>tree(v,k,depth+1)).join('')}</details>`;
 }
-function moduleName(k){return {relations:'프로세스 관계',network:'네트워크 바이트',files:'전역 파일 복구'}[k]||k;}
+function moduleName(k){return {relations:'프로세스 관계',network:'네트워크 바이트',files:'전역 파일 복구',terminal:'터미널 복구'}[k]||k;}
 async function loadJob(job='baseline'){
  state.job=job;
  try{state.summary=await api(query('/api/summary'));}
@@ -56,6 +57,7 @@ async function loadJob(job='baseline'){
 function navigate(view){if(!views[view])view='overview';location.hash=view;if(state.view===view)render();}
 async function render(){
  if(!state.summary)return;
+ window.TerminalPanel?.dispose();
  const current=++requestSequence;
  state.view=views[location.hash.slice(1)]?location.hash.slice(1):'overview';
  const v=state.view,[title,description]=views[v];
@@ -70,6 +72,7 @@ async function render(){
  try{
   if(v==='overview'){renderOverview();return;}
   if(v==='evidence'){renderEvidence();return;}
+  if(v==='terminal'){await TerminalPanel.render({container:$('#view-content'),job:state.job,pid:state.pid,summary:state.summary,api,query,E,toast,isCurrent:()=>current===requestSequence});return;}
   if(v==='forensic'){await renderForensics();return;}
   const d=await api(query('/api/table',{view:v,q:state.q,pid:['catalog','payloads','issues'].includes(v)?'':state.pid,offset:state.offset,available:state.available&&v==='catalog'}));
   if(current!==requestSequence)return;

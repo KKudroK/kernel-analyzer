@@ -478,7 +478,7 @@ def bootstrap(memory: SparseLime, layout: Layout, cache: Cache,
 # ---- Resource symbol layout ----
 
 
-LAYOUT_VERSION = 5
+LAYOUT_VERSION = 6
 FIELDS = {
     'task_struct': 'files signal thread_node nsproxy',
     'signal_struct': 'thread_head',
@@ -493,14 +493,17 @@ FIELDS = {
     'vfsmount': 'mnt_root',
     'socket': 'sk file type state',
     'socket_alloc': 'socket vfs_inode',
-    'sock': '__sk_common sk_protocol sk_type sk_socket sk_receive_queue.qlen sk_write_queue.qlen',
-    'sock_common': 'skc_family skc_state skc_net.net skc_rcv_saddr skc_daddr skc_num skc_dport skc_v6_rcv_saddr skc_v6_daddr skc_bound_dev_if skc_ipv6only',
+    'sock': '__sk_common sk_protocol sk_type sk_socket sk_receive_queue.qlen sk_write_queue.qlen sk_peer_pid sk_peer_cred',
+    'sock_common': 'skc_family skc_state skc_net.net skc_rcv_saddr skc_daddr skc_num skc_dport skc_v6_rcv_saddr skc_v6_daddr skc_bound_dev_if skc_ipv6only skc_nulls_node.next skc_nulls_node.pprev',
     'inet_sock': 'inet_saddr',
     'mptcp_sock': 'first conn_list',
     'mptcp_subflow_context': 'node tcp_sock conn',
     'unix_sock': 'sk peer addr',
     'unix_address': 'len name',
     'sockaddr_un': 'sun_path',
+    'pid': 'level numbers',
+    'upid': 'nr ns',
+    'cred': 'uid.val gid.val euid.val egid.val',
     'net': 'ns.inum',
     'nsproxy': 'net_ns mnt_ns ipc_ns uts_ns user_ns',
     'mnt_namespace': 'ns.inum',
@@ -581,7 +584,10 @@ class RelationLayout:
                     except KeyError:
                         pass
             if len(matches) != 1:
-                raise KeyError(name)
+                offsets = {m['offset'] for m in matches}
+                kinds = {m['type']['kind'] for m in matches}
+                if len(offsets) != 1 or len(kinds) != 1:
+                    raise KeyError(name)
             return matches[0]
 
         def size(desc):

@@ -1,0 +1,40 @@
+[
+  {
+    "name": "@xterm/xterm",
+    "version": "6.0.0",
+    "tarball": "https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz",
+    "integrity": "sha512-TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg==",
+    "sha256": "908e66e04af6c8dc6b00dd3b54de088e2e81e5ed866284fd6c2fb3c2d1c7a3f6",
+    "files": [
+      {
+        "file": "xterm.js",
+        "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972"
+      },
+      {
+        "file": "xterm_license.txt",
+        "sha256": "b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd"
+      },
+      {
+        "file": "xterm.css",
+        "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6"
+      }
+    ]
+  },
+  {
+    "name": "@xterm/addon-search",
+    "version": "0.16.0",
+    "tarball": "https://registry.npmjs.org/@xterm/addon-search/-/addon-search-0.16.0.tgz",
+    "integrity": "sha512-9OeuBFu0/uZJPu+9AHKY6g/w0Czyb/Ut0A5t79I4ULoU4IfU5BEpPFVGQxP4zTTMdfZEYkVIRYbHBX1xWwjeSA==",
+    "sha256": "e9d0795c72f4de749ed996ad7868f0738b44f37cee1e483be81977cefd7f4f81",
+    "files": [
+      {
+        "file": "addon_search.js",
+        "sha256": "7bc1b8c7b3549411f6f6f779524c4ded6ca621fd80d64b40a70ae7c78aefbf55"
+      },
+      {
+        "file": "addon_search_license.txt",
+        "sha256": "689ceb10716bd7a87a804c14951d7c2b818cbd60aab83d540902470ce3b13444"
+      }
+    ]
+  }
+]

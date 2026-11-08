@@ -20,8 +20,22 @@ from kernel_analyzer.relations.kernel_io import (AnalysisError, FieldAccess, Con
 IO_CONTENT_FIELDS = {
     'mm_struct': 'pgd', 'iovec': 'iov_base iov_len',
     'user_msghdr': 'msg_iov msg_iovlen',
-    'pipe_inode_info': 'head tail ring_size bufs', 'pipe_buffer': 'page offset len', 'page': '',
+    'pipe_inode_info': 'head tail ring_size curbuf nrbufs buffers bufs tmp_page',
+    'pipe_buffer': 'page offset len flags', 'page': '',
 }
+
+
+def _pipe_tmp_pages(reader, layout, address):
+    if not layout.has('pipe_inode_info', 'tmp_page'):
+        return set()
+    desc = layout.field('pipe_inode_info', 'tmp_page')
+    count = max(1, desc['size'] // 8)
+    pages = set()
+    for i in range(min(count, 8)):
+        p = reader.uint(address + desc['offset'] + i * 8, 8)
+        if p:
+            pages.add(p)
+    return pages
 
 
 class IOContents:
@@ -91,24 +105,60 @@ class IOContents:
 
     def pipe(self, address, files):
         capture = ContentCapture(self.r, self.budget)
-        out = {'pipe_address': hex(address), 'file_addresses': sorted(files), 'source': 'pipe_unread_buffers', 'buffers': []}
+        out = {'pipe_address': hex(address), 'file_addresses': sorted(files),
+               'source': 'pipe_unread_and_residual_buffers', 'buffers': [], 'residual_slots': []}
         try:
-            head, tail, ring, bufs = (self.a.value(address, 'pipe_inode_info', f) for f in ('head', 'tail', 'ring_size', 'bufs'))
-            width = self.l.field('pipe_inode_info', 'head')['size'] * 8
-            count = (head - tail) & ((1 << width) - 1)
+            if self.l.has('pipe_inode_info', 'head') and self.l.has('pipe_inode_info', 'tail') and self.l.has('pipe_inode_info', 'ring_size'):
+                head, tail, ring, bufs = (self.a.value(address, 'pipe_inode_info', f) for f in ('head', 'tail', 'ring_size', 'bufs'))
+                width = self.l.field('pipe_inode_info', 'head')['size'] * 8
+                count = (head - tail) & ((1 << width) - 1)
+            elif self.l.has('pipe_inode_info', 'curbuf') and self.l.has('pipe_inode_info', 'nrbufs') and self.l.has('pipe_inode_info', 'buffers'):
+                tail = self.a.value(address, 'pipe_inode_info', 'curbuf')
+                count = self.a.value(address, 'pipe_inode_info', 'nrbufs')
+                ring = self.a.value(address, 'pipe_inode_info', 'buffers')
+                bufs = self.a.value(address, 'pipe_inode_info', 'bufs')
+                head = (tail + count) & 0xffffffff
+            else:
+                raise AnalysisError('Unsupported pipe_inode_info ring fields in ISF')
+            tmp_pages = _pipe_tmp_pages(self.r, self.l, address)
+            out['tmp_page'] = hex(min(tmp_pages)) if tmp_pages else None
             if not ring or ring & (ring - 1) or count > min(ring, self.budget.nodes):
                 raise AnalysisError('Pipe ring size/count limit or corruption')
             offset = 0
+            active_slots = set()
             for index in range(count):
-                buf = bufs + ((tail + index) & (ring - 1)) * self.l.sizes['pipe_buffer']
+                slot_idx = (tail + index) & (ring - 1)
+                active_slots.add(slot_idx)
+                buf = bufs + slot_idx * self.l.sizes['pipe_buffer']
                 page, start, length = (self.a.value(buf, 'pipe_buffer', f) for f in ('page', 'offset', 'len'))
                 if start + length > 4096:
                     raise AnalysisError('Pipe buffer exceeds a page')
-                out['buffers'].append({'buffer_address': hex(buf), 'page_address': hex(page), 'offset': offset, 'length': length})
+                out['buffers'].append({'slot_index': slot_idx, 'buffer_address': hex(buf), 'page_address': hex(page), 'offset': offset, 'length': length})
                 capture.read(page_physical(self.r, self.a, page) + start, length, offset,
-                             physical=True, buffer_address=hex(buf), page_address=hex(page))
+                             physical=True, storage='pipe_unread', slot_index=slot_idx,
+                             buffer_address=hex(buf), page_address=hex(page))
                 offset += length
             out['queued_bytes'] = offset
+            residual_offset = 0
+            for slot_idx in range(min(ring, self.budget.nodes)):
+                buf = bufs + slot_idx * self.l.sizes['pipe_buffer']
+                page, start, length = (self.a.value(buf, 'pipe_buffer', f) for f in ('page', 'offset', 'len'))
+                if not page or start == 0 or start > 4096:
+                    continue
+                try:
+                    pa = page_physical(self.r, self.a, page)
+                except AnalysisError:
+                    continue
+                out['residual_slots'].append({
+                    'slot_index': slot_idx, 'buffer_address': hex(buf), 'page_address': hex(page),
+                    'in_active_window': slot_idx in active_slots, 'matches_tmp_page': page in tmp_pages,
+                    'consumed_bytes': start, 'unread_length': length, 'residual_offset': residual_offset,
+                })
+                capture.read(pa, start, residual_offset, physical=True, storage='pipe_consumed_residual',
+                             slot_index=slot_idx, buffer_address=hex(buf), page_address=hex(page),
+                             matches_tmp_page=(page in tmp_pages))
+                residual_offset += start
+            out['consumed_residual_bytes'] = residual_offset
         except AnalysisError as exc:
             capture.errors.append(str(exc))
         out.update(capture.result())
@@ -201,12 +251,14 @@ def syscall_arguments(number, registers):
 
 # ---- Call symbol layout ----
 
-LAYOUT_VERSION = 6
+LAYOUT_VERSION = 7
 
 FIELDS = {
     'mm_struct': 'pgd',
     'file': 'f_inode f_op private_data',
-    'inode': 'i_private',
+    'inode': 'i_private i_ino i_dentry.first',
+    'dentry': 'd_parent d_name.name d_name.len d_inode d_flags d_u.d_alias.next d_alias.next',
+    'mount': 'mnt mnt_parent mnt_mountpoint',
     'task_struct': 'stack thread.sp on_cpu __state state exit_state flags mm files fs sighand io_context sysvsem.undo_list nameidata thread_pid start_boottime nsproxy cred',
     'bpf_map': 'key_size value_size map_type',
     'nsproxy': 'ipc_ns', 'ipc_namespace': 'ids', 'ipc_ids': 'ipcs_idr', 'idr': 'idr_rt.xa_head',
@@ -230,10 +282,16 @@ FIELDS = {
     'epitem': 'rbn rdllink ep ffd.fd ffd.file event.events event.data',
     'rb_node': 'rb_left rb_right',
     'eventfd_ctx': 'count',
-    'pipe_inode_info': 'head tail ring_size bufs readers writers',
-    'pipe_buffer': 'page offset len',
+    'fsnotify_group': 'marks_list.next num_marks',
+    'fsnotify_mark': 'g_list.next connector mask flags',
+    'fsnotify_mark_connector': 'type flags obj',
+    'inotify_inode_mark': 'fsn_mark wd',
+    'timerfd_ctx': 'tmr ktmr clockid ticks expired tintv settime_flags',
+    'hrtimer': 'node _softexpires state function',
+    'pipe_inode_info': 'head tail ring_size curbuf nrbufs buffers bufs tmp_page readers writers',
+    'pipe_buffer': 'page offset len flags',
     'page': '',
-    'sock': 'sk_receive_queue',
+    'sock': 'sk_receive_queue sk_write_queue',
     'sk_buff_head': 'next prev qlen',
     'tcp_sock': 'copied_seq rcv_nxt write_seq snd_nxt snd_una snd_wnd packets_out',
     'tcp_skb_cb': 'seq end_seq tcp_flags',
@@ -246,7 +304,7 @@ ACTIVITY_FIELDS = FIELDS
 
 SYMBOLS = ('key_serial_tree', 'pidfs_file_operations', 'pidfd_fops', 'bpf_map_fops', 'init_stack', '__top_init_kernel_stack', '__start_orc_unwind_ip',
            '__stop_orc_unwind_ip', '__start_orc_unwind', '__stop_orc_unwind',
-           '_stext', '_etext', 'eventpoll_fops', 'eventfd_fops', 'vmemmap_base')
+           '_stext', '_etext', 'eventpoll_fops', 'eventfd_fops', 'inotify_fops', 'fanotify_fops', 'timerfd_fops', 'vmemmap_base')
 
 class ActivityLayout:
     @staticmethod
@@ -280,7 +338,8 @@ class ActivityLayout:
                 if old is None or name.startswith('__x64_sys_') or (old.startswith('__') and not name.startswith('__')):
                     names[address] = name
         layout.data.update(stack_size=stack_size, regs_offset=regs_offset,
-                           text_names=sorted(names.items()), syscall_user_layouts=compile_user_layouts(raw))
+                           text_names=sorted(names.items()), syscall_user_layouts=compile_user_layouts(raw),
+                           fsnotify_obj_type=raw.get('enums', {}).get('fsnotify_obj_type', {}).get('constants', {}))
         cache.put('activity_isf', key, layout.data)
         return layout, False
 
@@ -409,6 +468,19 @@ EVENT_BITS = {1: 'IN', 2: 'PRI', 4: 'OUT', 8: 'ERR', 16: 'HUP', 8192: 'RDHUP',
               1 << 28: 'EXCLUSIVE', 1 << 29: 'WAKEUP',
               1 << 30: 'ONESHOT', 1 << 31: 'EDGE_TRIGGERED'}
 
+INOTIFY_BITS = {
+    0x00000001: 'IN_ACCESS', 0x00000002: 'IN_MODIFY', 0x00000004: 'IN_ATTRIB',
+    0x00000008: 'IN_CLOSE_WRITE', 0x00000010: 'IN_CLOSE_NOWRITE', 0x00000020: 'IN_OPEN',
+    0x00000040: 'IN_MOVED_FROM', 0x00000080: 'IN_MOVED_TO', 0x00000100: 'IN_CREATE',
+    0x00000200: 'IN_DELETE', 0x00000400: 'IN_DELETE_SELF', 0x00000800: 'IN_MOVE_SELF',
+    0x01000000: 'IN_ONLYDIR', 0x40000000: 'IN_ISDIR',
+}
+
+CLOCK_NAMES = {
+    0: 'CLOCK_REALTIME', 1: 'CLOCK_MONOTONIC', 7: 'CLOCK_BOOTTIME',
+    8: 'CLOCK_REALTIME_ALARM', 9: 'CLOCK_BOOTTIME_ALARM',
+}
+
 def sequence_distance(end, start):
     """Unambiguous forward TCP sequence distance, modulo 2**32."""
     value = (end - start) & 0xffffffff
@@ -489,9 +561,18 @@ class ResourceActivity:
         out, prefix = {'kind': 'pipe', 'buffers': []}, Prefix(self.payload_bytes)
         self.pipes[address] = out
         try:
-            head, tail, ring, bufs = (self.val(address, 'pipe_inode_info', n) for n in ('head', 'tail', 'ring_size', 'bufs'))
-            width = self.l.field('pipe_inode_info', 'head')['size'] * 8
-            count = (head - tail) & ((1 << width) - 1)
+            if self.l.has('pipe_inode_info', 'head') and self.l.has('pipe_inode_info', 'tail') and self.l.has('pipe_inode_info', 'ring_size'):
+                head, tail, ring, bufs = (self.val(address, 'pipe_inode_info', n) for n in ('head', 'tail', 'ring_size', 'bufs'))
+                width = self.l.field('pipe_inode_info', 'head')['size'] * 8
+                count = (head - tail) & ((1 << width) - 1)
+            elif self.l.has('pipe_inode_info', 'curbuf') and self.l.has('pipe_inode_info', 'nrbufs') and self.l.has('pipe_inode_info', 'buffers'):
+                tail = self.val(address, 'pipe_inode_info', 'curbuf')
+                count = self.val(address, 'pipe_inode_info', 'nrbufs')
+                ring = self.val(address, 'pipe_inode_info', 'buffers')
+                bufs = self.val(address, 'pipe_inode_info', 'bufs')
+                head = (tail + count) & 0xffffffff
+            else:
+                raise AnalysisError('Unsupported pipe_inode_info ring fields in ISF')
             if not ring or ring & (ring - 1) or count > ring or count > self.max_nodes:
                 raise AnalysisError('Pipe ring inconsistent or exceeds node limit')
             total = 0
@@ -507,8 +588,113 @@ class ResourceActivity:
                     except AnalysisError as exc:
                         prefix.error = str(exc)
                 total += length
+            consumed_bytes = 0
+            for slot_idx in range(min(ring, self.max_nodes)):
+                buf = bufs + slot_idx * self.l.sizes['pipe_buffer']
+                page, offset = self.val(buf, 'pipe_buffer', 'page'), self.val(buf, 'pipe_buffer', 'offset')
+                if page and 0 < offset <= 4096:
+                    consumed_bytes += offset
+            tmp_pages = _pipe_tmp_pages(self.r, self.l, address)
             out.update(status='read', queued_bytes=total, buffer_count=count,
+                       consumed_residual_bytes=consumed_bytes,
+                       tmp_page=hex(min(tmp_pages)) if tmp_pages else None,
                        payload=prefix.result(total), head=head, tail=tail)
+        except AnalysisError as exc:
+            out.update(status='partial', error=str(exc))
+        return out
+
+    def dentry_chain_path(self, dentry):
+        parts, seen = [], set()
+        current = dentry
+        for _ in range(128):
+            if not current or current in seen:
+                break
+            seen.add(current)
+            parent = self.val(current, 'dentry', 'd_parent')
+            length = self.val(current, 'dentry', 'd_name.len')
+            pointer = self.val(current, 'dentry', 'd_name.name')
+            if length > 255:
+                raise AnalysisError('Invalid dentry name length')
+            name = self.r.read(pointer, length).decode('utf-8', 'backslashreplace') if length else ''
+            if name and name != '/':
+                parts.append(name)
+            if not parent or parent == current:
+                break
+            current = parent
+        return '/' + '/'.join(reversed(parts)) if parts else '/'
+
+    def fsnotify(self, kind, address):
+        out = {'kind': kind, 'watches': [], 'watch_count': 0}
+        try:
+            head = address + self.l.off('fsnotify_group', 'marks_list.next')
+            off_glist = self.l.off('fsnotify_mark', 'g_list.next')
+            off_dalias = (self.l.off('dentry', 'd_u.d_alias.next') if self.l.has('dentry', 'd_u.d_alias.next')
+                          else self.l.off('dentry', 'd_alias.next') if self.l.has('dentry', 'd_alias.next') else None)
+            obj_types = self.l.data.get('fsnotify_obj_type') or {}
+            inode_type = obj_types.get('FSNOTIFY_OBJ_TYPE_INODE', 0)
+            vfsmnt_type = obj_types.get('FSNOTIFY_OBJ_TYPE_VFSMOUNT', 1)
+            node, previous, seen = self.r.uint(head), head, set()
+            while node and node != head:
+                if node in seen or len(seen) >= self.max_nodes:
+                    raise AnalysisError('fsnotify marks_list cycle/limit')
+                seen.add(node)
+                following, backward = struct.unpack('<QQ', self.r.read(node, 16))
+                if backward != previous:
+                    raise AnalysisError('fsnotify marks_list backlink mismatch')
+                mark = node - off_glist
+                mask = self.val(mark, 'fsnotify_mark', 'mask')
+                conn = self.val(mark, 'fsnotify_mark', 'connector') if self.l.has('fsnotify_mark', 'connector') else 0
+                watch = {
+                    'mark_address': hex(mark),
+                    'event_mask': mask,
+                    'events': [name for bit, name in INOTIFY_BITS.items() if mask & bit],
+                }
+                if kind == 'inotify' and self.l.has('inotify_inode_mark', 'fsn_mark') and self.l.has('inotify_inode_mark', 'wd'):
+                    try:
+                        imark = mark - self.l.off('inotify_inode_mark', 'fsn_mark')
+                        watch['wd'] = self.val(imark, 'inotify_inode_mark', 'wd')
+                    except AnalysisError:
+                        pass
+                if conn:
+                    ctype = self.val(conn, 'fsnotify_mark_connector', 'type')
+                    obj = self.val(conn, 'fsnotify_mark_connector', 'obj')
+                    watch['object_type'] = 'inode' if ctype == inode_type else 'vfsmount' if ctype == vfsmnt_type else f'type_{ctype}'
+                    watch['object_address'] = hex(obj) if obj else None
+                    if obj:
+                        try:
+                            if ctype == inode_type:
+                                watch['inode'] = self.val(obj, 'inode', 'i_ino')
+                                if off_dalias is not None and self.l.has('inode', 'i_dentry.first'):
+                                    alias = self.val(obj, 'inode', 'i_dentry.first')
+                                    if alias:
+                                        watch['watched_path'] = self.dentry_chain_path(alias - off_dalias)
+                            elif ctype == vfsmnt_type and self.l.has('mount', 'mnt_mountpoint'):
+                                mp = self.val(obj, 'mount', 'mnt_mountpoint')
+                                if mp:
+                                    watch['watched_path'] = self.dentry_chain_path(mp)
+                        except AnalysisError as exc:
+                            watch['path_error'] = str(exc)
+                out['watches'].append(watch)
+                previous, node = node, following
+            out['watch_count'] = len(out['watches'])
+            out['status'] = 'read'
+        except AnalysisError as exc:
+            out.update(status='partial', error=str(exc))
+        return out
+
+    def timerfd(self, address):
+        out = {'kind': 'timerfd'}
+        try:
+            clockid = self.val(address, 'timerfd_ctx', 'clockid')
+            tintv = self.val(address, 'timerfd_ctx', 'tintv')
+            ticks = self.val(address, 'timerfd_ctx', 'ticks')
+            expired = self.val(address, 'timerfd_ctx', 'expired')
+            tmr_off = (self.l.off('timerfd_ctx', 'tmr') if self.l.has('timerfd_ctx', 'tmr')
+                       else self.l.off('timerfd_ctx', 'ktmr') if self.l.has('timerfd_ctx', 'ktmr') else None)
+            softexp = self.val(address + tmr_off, 'hrtimer', '_softexpires') if tmr_off is not None and self.l.has('hrtimer', '_softexpires') else None
+            state = self.val(address + tmr_off, 'hrtimer', 'state') if tmr_off is not None and self.l.has('hrtimer', 'state') else None
+            out.update(status='read', clockid=clockid, clock_name=CLOCK_NAMES.get(clockid, f'CLOCK_{clockid}'),
+                       interval_ns=tintv, softexpires_ns=softexp, ticks=ticks, expired=expired, hrtimer_state=state)
         except AnalysisError as exc:
             out.update(status='partial', error=str(exc))
         return out
@@ -579,6 +765,18 @@ class ResourceActivity:
                 elif 'eventfd_fops' in self.l.symbols and fop == self.symbol('eventfd_fops'):
                     ctx = self.r.value(address, 'file', 'private_data')
                     out = {'kind': 'eventfd', 'status': 'read', 'counter': self.val(ctx, 'eventfd_ctx', 'count')}
+                elif 'inotify_fops' in self.l.symbols and fop == self.symbol('inotify_fops'):
+                    ctx = self.r.value(address, 'file', 'private_data')
+                    if ctx:
+                        out = self.fsnotify('inotify', ctx)
+                elif 'fanotify_fops' in self.l.symbols and fop == self.symbol('fanotify_fops'):
+                    ctx = self.r.value(address, 'file', 'private_data')
+                    if ctx:
+                        out = self.fsnotify('fanotify', ctx)
+                elif 'timerfd_fops' in self.l.symbols and fop == self.symbol('timerfd_fops'):
+                    ctx = self.r.value(address, 'file', 'private_data')
+                    if ctx:
+                        out = self.timerfd(ctx)
         except AnalysisError as exc:
             out = {'status': 'unavailable', 'error': str(exc)}
         self.files[address] = out

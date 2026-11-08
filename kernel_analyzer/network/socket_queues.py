@@ -32,17 +32,31 @@ class Inspector:
 
     def field(self, kind, address, member):
         at, spec = self.address(kind, address, member)
-        if spec['kind'] == 'pointer':
+        size = self.scalar_size(kind, member, spec)
+        value = int.from_bytes(self.b.layer.read(at, size, pad=False), 'little')
+        if spec['kind'] == 'bitfield':
+            value = (value >> spec['bit_position']) & ((1 << spec['bit_length']) - 1)
+        return value
+
+    def scalar_size(self, kind, member, spec):
+        base = spec['type'] if spec['kind'] == 'bitfield' else spec
+        if base['kind'] == 'pointer' and spec['kind'] != 'bitfield':
             size = 8
-        elif spec['kind'] == 'base':
-            size = self.bases[spec['name']]['size']
+        elif base['kind'] == 'base':
+            size = self.bases[base['name']]['size']
         else:
             raise ValueError(f'Non-scalar {kind}.{member}: {spec}')
-        return int.from_bytes(self.b.layer.read(at, size, pad=False), 'little')
+        if not 1 <= size <= 8:
+            raise ValueError(f'Invalid scalar size for {kind}.{member}: {size}')
+        if spec['kind'] == 'bitfield' and not (
+                0 <= spec['bit_position'] < size * 8 and
+                1 <= spec['bit_length'] <= size * 8 - spec['bit_position']):
+            raise ValueError(f'Invalid bitfield bounds for {kind}.{member}: {spec}')
+        return size
 
     def evidence(self, kind, address, member):
         at, spec = self.address(kind, address, member)
-        size = 8 if spec['kind'] == 'pointer' else self.bases[spec['name']]['size']
+        size = self.scalar_size(kind, member, spec)
         return self.b.evidence_at(at, size)
 
     def buffer(self, address):

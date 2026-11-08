@@ -13,7 +13,7 @@ from kernel_analyzer.forensics.shared import (
     merge_fields, open_capture, path_name, source_metadata, task_threads, tasks,
 )
 from kernel_analyzer.relations.kernel_io import AnalysisError
-from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, MapleTree, walk_user_pages
+from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, walk_vma_ranges, walk_user_pages
 from kernel_analyzer.relations.process_files import CONTENT_FIELDS
 
 REQUIRED_FIELDS = merge_fields(PATH_FIELDS, FD_FIELDS, CONTENT_FIELDS, MEMORY_FIELDS, {
@@ -194,9 +194,8 @@ class MemfdTracker:
                     self.issues.issue('target_fd_file', error, pid=target_pid, file_address=hex(file_ptr))
 
         if target_mm:
-            tree = MapleTree(self.r, self.rel)
             try:
-                for _, _, vma in tree.walk(target_mm + self.rel.off('mm_struct', 'mm_mt'), limit=MAX_VMAS):
+                for _, _, vma in walk_vma_ranges(self.r, self.rel, target_mm, limit=MAX_VMAS):
                     vm_file = self.r.value(vma, 'vm_area_struct', 'vm_file')
                     if vm_file:
                         candidate_files[self._object_key(vm_file)] = vm_file

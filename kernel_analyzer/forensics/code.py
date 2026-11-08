@@ -14,7 +14,7 @@ from kernel_analyzer.forensics.shared import (
     merge_fields, open_capture, path_name, source_metadata,
 )
 from kernel_analyzer.relations.kernel_io import AnalysisError, MissingBytes
-from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, MapleTree
+from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, walk_vma_ranges
 from kernel_analyzer.relations.process_files import CONTENT_FIELDS
 
 REQUIRED_FIELDS = merge_fields(PATH_FIELDS, FD_FIELDS, CONTENT_FIELDS, MEMORY_FIELDS, {
@@ -93,10 +93,9 @@ class CodeTamperingDetector:
         expected = self.r.value(mm_addr, 'mm_struct', 'map_count')
         if not 0 <= expected <= MAX_VMAS:
             raise AnalysisError(f'Invalid mm_struct.map_count {expected}')
-        tree = MapleTree(self.r, self.rel)
         vmas = []
         seen = set()
-        for start, last, entry in tree.walk(mm_addr + self.rel.off('mm_struct', 'mm_mt'), limit=MAX_VMAS):
+        for start, last, entry in walk_vma_ranges(self.r, self.rel, mm_addr, limit=MAX_VMAS):
             if entry in seen:
                 raise AnalysisError('Duplicate VMA pointer in Maple tree')
             seen.add(entry)

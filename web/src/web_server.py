@@ -16,6 +16,7 @@ import uuid
 from result_model import ResultModel, read, safe_numbers
 from forensic_service import ForensicService
 from attack_service import AttackService
+from terminal_service import TerminalService
 
 parser=argparse.ArgumentParser()
 parser.add_argument('--config',type=Path,required=True)
@@ -48,6 +49,7 @@ if config['sample_case'] and (baseline_output/'result.json').is_file():
     jobs['baseline']={'id':'baseline','status':'finished','output':str(baseline_output),'label':sample_name,'pids':config['sample_pids'],'case':config['sample_case']}
 forensics=ForensicService(config['analyzer_root'],config['symbols'],lab/'outputs/forensic_checks')
 attacks=AttackService(forensics,lab/'outputs/attack_investigations')
+terminals=TerminalService(forensics,lab/'outputs/terminal_recovery')
 uploads=set()
 active_lock=threading.Lock()
 
@@ -151,6 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path=='/api/summary': return self.send(model(job).summary())
             if url.path=='/api/collections':
                 return self.send({'collections':[{'id':r['id'],'label':r.get('label',r['id']),'pids':r['pids']} for r in jobs.values() if r.get('status')=='finished' and r.get('case')]})
+            if url.path=='/api/terminal':return self.send(terminals.status(jobs[job],int(q['pid'])))
             if url.path=='/api/forensic':return self.send(forensics.status(jobs[job],int(q['pid'])))
             if url.path=='/api/investigation':return self.send(attacks.snapshot(jobs[job],model(job),int(q['pid']) if 'pid' in q else None))
             if url.path=='/api/table':
@@ -198,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.check_origin(); request=self.json_body()
+            if self.path=='/api/terminal':
+                return self.send(terminals.start(jobs[request.get('job','baseline')],request['pid']),status=202)
             if self.path=='/api/forensic':
                 return self.send(forensics.start(jobs[request.get('job','baseline')],request['pid']),status=202)
             if self.path=='/api/investigation':

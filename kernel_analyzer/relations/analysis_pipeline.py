@@ -206,6 +206,26 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
     if pending_resources:
         from kernel_analyzer.relations.process_pending import PendingLayout; from kernel_analyzer.relations.process_pending import PendingResources
         pending_layout, pending_cached = PendingLayout.load(isf, cache, RelationLayout)
+    run_accounting = feature in ('all', 'identity', 'activity', 'execution')
+    accounting_layout, accounting_cached = None, None
+    if run_accounting:
+        from kernel_analyzer.relations.process_accounting import AccountingLayout, ProcessAccounting
+        accounting_layout, accounting_cached = AccountingLayout.load(isf, cache, RelationLayout)
+    run_vfs_dcache = paths and feature in ('all', 'files')
+    vfs_dcache_layout, vfs_dcache_cached = None, None
+    if run_vfs_dcache:
+        from kernel_analyzer.relations.vfs_dcache import VfsDcacheLayout, VfsDcacheAnalyzer
+        vfs_dcache_layout, vfs_dcache_cached = VfsDcacheLayout.load(isf, cache, RelationLayout)
+    run_net_topology = feature in ('all', 'network')
+    net_topology_layout, net_topology_cached = None, None
+    if run_net_topology:
+        from kernel_analyzer.relations.network_topology import NetworkTopologyLayout, NetworkTopologyAnalyzer
+        net_topology_layout, net_topology_cached = NetworkTopologyLayout.load(isf, cache, RelationLayout)
+    run_printk = feature == 'all'
+    printk_layout, printk_cached = None, None
+    if run_printk:
+        from kernel_analyzer.system.printk import PrintkLayout, PrintkAnalyzer
+        printk_layout, printk_cached = PrintkLayout.load(isf, cache, RelationLayout)
     memory = identity.SparseLime(dump)
     try:
         kernel, bootstrap_cached = identity.bootstrap(memory, base_layout, cache,
@@ -359,6 +379,38 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
             apply_stage(processes, link_call_memory(processes, mapping_reader))
         file_mapping_scope['enabled'] = bool(memory_context or execution)
         mappings_done = time.perf_counter()
+        accounting_scope = {'enabled': False}
+        if run_accounting:
+            accounting_analyzer = ProcessAccounting(reader, accounting_layout, catalog.tasks, fd_owners.tables,
+                                                    fd_owners.process_tables, resources.files, resources.path)
+            accounting_result = accounting_analyzer.run(processes)
+            apply_stage(processes, accounting_result)
+            accounting_scope = accounting_result['scope']
+        vfs_dcache_scope = {'enabled': False}
+        if run_vfs_dcache:
+            vfs_dcache_analyzer = VfsDcacheAnalyzer(reader, vfs_dcache_layout, isf_path=isf, cache=cache,
+                                                    recover_closed_contents=contents)
+            vfs_dcache_result = vfs_dcache_analyzer.run(processes, catalog.tasks)
+            apply_stage(processes, vfs_dcache_result)
+            vfs_dcache_scope = vfs_dcache_result['scope']
+        net_topology_scope = {'enabled': False}
+        net_environment = None
+        if run_net_topology:
+            net_topo_analyzer = NetworkTopologyAnalyzer(reader, net_topology_layout)
+            net_topo_stage, net_environment = net_topo_analyzer.run(processes, catalog.tasks, network.socket_owners)
+            apply_stage(processes, net_topo_stage)
+            net_topology_scope = net_topo_stage['scope']
+        printk_summary = None
+        if run_printk:
+            printk_res = PrintkAnalyzer(reader, printk_layout).run()
+            printk_summary = {
+                'status': printk_res.get('status'),
+                'format': printk_res.get('format'),
+                'recovered_records_count': printk_res.get('recovered_records_count', 0),
+                'forensic_alerts_count': printk_res.get('forensic_alerts_count', 0),
+                'forensic_alerts': printk_res.get('forensic_alerts', []),
+                'recent_records': printk_res.get('records', [])[-50:],
+            }
         content_result = recover_contents(reader, isf, cache, processes,
             [file_mappings.get('files', {}), pending_files, execution_files], max_content_bytes,
             max_total_content_bytes, max_content_nodes, content_groups) if contents else None
@@ -392,6 +444,8 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                 'activity_file_index': activity_analyzer.referenced_files if activity_analyzer else {},
                 **({'analysis_feature': feature} if feature != 'all' else {}),
                 **({'contents': content_result} if contents else {}),
+                **({'network_environment': net_environment} if net_environment is not None else {}),
+                **({'printk_summary': printk_summary} if printk_summary is not None else {}),
                 'processes': dict(sorted(processes.items(), key=lambda x: int(x[0]))),
                 'pending_file_index': pending_files,
                 'execution_file_index': execution_files,
@@ -423,6 +477,9 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                           'pending_resources': pending_scope,
                           'execution': execution_scope,
                           'file_mappings': file_mapping_scope,
+                          'accounting': accounting_scope,
+                          'vfs_dcache': vfs_dcache_scope,
+                          'network_topology': net_topology_scope,
                           **({'contents': content_scope} if contents else {}),
                           'activity': {'enabled': activity, 'payload_prefix_limit': payload_bytes,
                                        'max_nodes_per_resource': max_activity_nodes,
@@ -438,6 +495,10 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                           'memory_isf_cache_hit': memory_cached,
                           'pending_isf_cache_hit': pending_cached,
                           'execution_isf_cache_hit': execution_cached,
+                          'accounting_isf_cache_hit': accounting_cached,
+                          'vfs_dcache_isf_cache_hit': vfs_dcache_cached,
+                          'net_topology_isf_cache_hit': net_topology_cached,
+                          'printk_isf_cache_hit': printk_cached,
                           'page_table_walks': reader.pt_walks, **memory.stats,
                           'seconds': {'setup_identity': identity_done - started,
                                       'owner_index': indexed - identity_done,

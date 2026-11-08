@@ -744,12 +744,16 @@ class KernelData:
         if row.get('status') == 'unavailable':
             errors = read_errors(row)
             return {'errors': errors} if errors else None
-        out = pick(row, ('receive_unread_bytes', 'send_not_sent_bytes', 'send_unacknowledged_bytes',
-            'peer_receive_window_bytes', 'queued_bytes', 'head', 'tail', 'counter',
-            'buffers', 'sequence', 'sequences', 'ready_list_count', 'overflow_transfer_active'))
+        out = pick(row, ('kind', 'receive_unread_bytes', 'send_not_sent_bytes', 'send_unacknowledged_bytes',
+            'peer_receive_window_bytes', 'queued_bytes', 'consumed_residual_bytes', 'tmp_page', 'head', 'tail', 'counter',
+            'buffers', 'sequence', 'sequences', 'ready_list_count', 'overflow_transfer_active',
+            'watch_count', 'watches', 'clockid', 'clock_name', 'interval_ns', 'softexpires_ns', 'ticks', 'expired', 'hrtimer_state'))
         if 'interests' in row:
             out['interests'] = [pick(r, ('registered_fd', 'file_address', 'event_mask', 'on_ready_list', 'user_data'))
                 for r in row['interests']]
+        if 'watches' in row:
+            out['watches'] = [pick(w, ('mark_address', 'wd', 'object_type', 'object_address', 'inode', 'event_mask', 'events', 'watched_path', 'path_error'))
+                for w in row['watches']]
         if 'buffers' in row:
             out['buffers'] = [pick(b, ('page', 'offset', 'length')) for b in row['buffers']]
         for key in ('sequence', 'sequences'):
@@ -789,7 +793,8 @@ class KernelData:
         out = self.file(row, binding) if binding else pick(row, ('sk_address',))
         out.update(pick(row, ('family', 'socket_type', 'netns_address', 'net_namespace_inum',
             'local', 'remote', 'name_bytes_hex', 'bound_device_index', 'selected_source_address',
-            'raw_ipv6_addresses', 'ipv6_only', 'receive_queue_packets', 'write_queue_packets', 'peer_sk_address')))
+            'raw_ipv6_addresses', 'ipv6_only', 'receive_queue_packets', 'write_queue_packets',
+            'peer_sk_address', 'peer_pid', 'peer_cred')))
         if 'state_number' in row:
             out['state'] = row['state_number']
         if 'socket_protocol_number' in row:
@@ -949,6 +954,12 @@ class KernelData:
         out['ptrace'] = [pick(r, ('tracee_pid', 'tracee_tid', 'tracer_pid', 'tracer_tid',
             'task_address', 'tracer_task_address')) for r in row['execution'].get('ptrace_links', [])] if row.get('execution') else None
         out['children'] = [c['host_pid'] for c in row['family'].get('children', [])] if 'family' in row else None
+        if 'accounting' in row:
+            out['accounting'] = row['accounting']
+        if 'vfs_dcache' in row:
+            out['vfs_dcache'] = row['vfs_dcache']
+        if 'network_topology' in row:
+            out['network_topology'] = row['network_topology']
         if row.get('identity_evidence', {}).get('errors'):
             out['identity_errors'] = row['identity_evidence']['errors']
         return with_errors(out, row)
@@ -1003,20 +1014,25 @@ class KernelData:
             'errors': self.raw.get('errors', [])}
         if 'contents' in self.raw:
             out['contents'] = self.raw['contents']
+        if 'network_environment' in self.raw:
+            out['network_environment'] = self.raw['network_environment']
+        if 'printk_summary' in self.raw:
+            out['printk_summary'] = self.raw['printk_summary']
         feature = self.raw.get('analysis_feature')
         if feature:
             out['analysis_feature'] = feature
             sections = {
-                'identity': {'children'},
-                'network': {'fd_tables', 'network'},
-                'files': {'fd_tables', 'files', 'ipc', 'address_spaces'},
+                'identity': {'children', 'accounting'},
+                'network': {'fd_tables', 'network', 'network_topology'},
+                'files': {'fd_tables', 'files', 'ipc', 'address_spaces', 'vfs_dcache'},
                 'memory': {'address_spaces', 'shared_memory'},
-                'activity': {'fd_tables', 'files', 'network', 'ipc', 'threads', 'address_spaces'},
+                'activity': {'fd_tables', 'files', 'network', 'ipc', 'threads', 'address_spaces', 'accounting'},
                 'pending': {'pending_resources'},
-                'execution': {'address_spaces', 'ptrace'},
+                'execution': {'address_spaces', 'ptrace', 'accounting'},
             }
             optional = {'fd_tables', 'files', 'network', 'ipc', 'threads', 'address_spaces',
-                        'shared_memory', 'pending_resources', 'ptrace', 'children'}
+                        'shared_memory', 'pending_resources', 'ptrace', 'children',
+                        'accounting', 'vfs_dcache', 'network_topology'}
             for process in out['processes'].values():
                 for name in optional - sections[feature]:
                     process.pop(name, None)

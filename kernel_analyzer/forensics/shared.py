@@ -6,7 +6,7 @@ from pathlib import Path
 
 from kernel_analyzer.relations import kernel_io as kio
 from kernel_analyzer.relations.kernel_io import AnalysisError, Cache, ContentBudget, Layout, Reader, RelationLayout, SparseLime, bootstrap, file_identity
-from kernel_analyzer.relations.process_files import CONTENT_FIELDS, FileContents
+from kernel_analyzer.relations.process_files import CONTENT_FIELDS, FileContents, cache_page_type
 
 PATH_FIELDS={
     'path':'mnt dentry','dentry':'d_parent d_name.len d_name.name',
@@ -140,16 +140,18 @@ def mount_namespace(reader,layout,mnt):
     return {'mount_address':hex(mount),'namespace_address':hex(ns),'inum':reader.value(ns,'mnt_namespace','ns.inum'),'status':'namespace_observed'}
 
 def cache_page(reader,layout,mapping,inode,index):
-    """Read one captured file page by its real XArray/folio reference."""
+    """Read one captured file page by its real XArray/page-cache reference."""
     if reader.value(mapping,'address_space','host')!=inode:raise AnalysisError('Mapping host differs from file inode')
     source=FileContents(reader,layout,ContentBudget(4096,4096,4096))
     for first,span,page,slot in source.entries(mapping):
         if not first<=index<first+span:continue
         if page is None:raise AnalysisError('File page is a nonresident XArray value')
-        if reader.value(page,'folio','mapping')!=mapping:raise AnalysisError('Folio mapping backlink mismatch')
-        base=reader.value(page,'folio','index');delta=index-base
+        page_type=cache_page_type(layout)
+        if reader.value(page,page_type,'mapping')!=mapping:raise AnalysisError('File page mapping backlink mismatch')
+        base=reader.value(page,page_type,'index');delta=index-base
         nr=1
         if span>1 or base!=first:
+            if page_type=='page':raise AnalysisError('Legacy compound page-cache spans are not supported')
             field='_nr_pages' if layout.has('folio','_nr_pages') else '_folio_nr_pages'
             nr=reader.value(page,'folio',field)
         if not 0<=delta<nr or nr>1<<18:raise AnalysisError('File index outside observed folio')
@@ -158,7 +160,8 @@ def cache_page(reader,layout,mapping,inode,index):
         physical=((page-vmemmap)//size+delta)*4096
         raw=reader.memory.read(physical,4096)
         range_start,_,file_offset=reader.memory.locate(physical)
-        return raw,{'source':'resident_page_cache','physical_address':hex(physical),'folio_address':hex(page),
+        return raw,{'source':'resident_page_cache','physical_address':hex(physical),
+                    ('folio_address' if page_type=='folio' else 'page_address'):hex(page),
                     'mapping_address':hex(mapping),'inode_address':hex(inode),'file_offset':index*4096,
                     'xarray_slot_address':hex(slot),'dump_file_offset':file_offset+physical-range_start,'sha256':hashlib.sha256(raw).hexdigest()}
     raise AnalysisError('No resident file page observed at requested offset')
