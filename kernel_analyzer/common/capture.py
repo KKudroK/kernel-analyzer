@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,6 +51,8 @@ class DumpCase:
     """
 
     def __init__(self, directory: Path):
+        self._image_stream = None
+        self._read_lock = threading.RLock()
         self.directory = directory.resolve(strict=True)
         manifest_path = self.directory / "manifest.json"
         with manifest_path.open("rb") as stream:
@@ -241,7 +244,10 @@ class DumpCase:
 
     def read_physical(self, address: int, size: int) -> bytes:
         parts = self.spans(address, size)
-        with self.image.open("rb") as image:
+        with self._read_lock:
+            if self._image_stream is None:
+                self._image_stream = self.image.open("rb", buffering=0)
+            image = self._image_stream
             data = bytearray()
             for part in parts:
                 require(part["status"] == "selected", f"Physical data unavailable: {part}")
@@ -250,6 +256,24 @@ class DumpCase:
                 require(len(block) == part["bytes"], "Input changed/truncated after verification")
                 data.extend(block)
         return bytes(data)
+
+    def close(self):
+        """Release the lazy reader; a subsequent read may reopen it."""
+        with self._read_lock:
+            if self._image_stream is not None:
+                self._image_stream.close()
+                self._image_stream = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        stream = getattr(self, '_image_stream', None)
+        if stream is not None:
+            stream.close()
 
     def provenance(self) -> dict:
         return {"directory": str(self.directory), "image": str(self.image),
