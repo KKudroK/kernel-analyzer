@@ -11,12 +11,13 @@ from kernel_analyzer.recovery.file_selection import contained, load_catalog, rea
 from kernel_analyzer.recovery.mapped_file_recovery import save_json
 
 
-def verify_plan(case, image, plan, output=None):
+def verify_plan(case, image, plan, output=None, prefix_limit=0):
     """Check every byte, including a plan whose payload has not been saved yet."""
     start, length = plan['file_offset'], plan['bytes']
     require(type(start) is int and type(length) is int and start >= 0 and length > 0,
             'Invalid planned extent')
     cursor, digest = start, hashlib.sha256()
+    prefix = bytearray()
     for chunk in plan['source_chunks']:
         count = chunk['bytes']
         require(chunk['file_offset'] == cursor and type(count) is int and 0 < count <= start + length - cursor,
@@ -31,6 +32,8 @@ def verify_plan(case, image, plan, output=None):
                 require(len(raw) == span['bytes'], 'Truncated source image')
                 if output is not None:
                     require(output.read(len(raw)) == raw, 'Saved bytes differ from the recorded source')
+                if len(prefix) < prefix_limit:
+                    prefix.extend(raw[:prefix_limit-len(prefix)])
                 digest.update(raw)
                 chunk_digest.update(raw)
         if chunk.get('sha256'):
@@ -40,6 +43,7 @@ def verify_plan(case, image, plan, output=None):
             'Planned content size/hash differs from the source')
     if output is not None:
         require(output.read(1) == b'', 'Saved file has unaccounted bytes')
+    return bytes(prefix)
 
 
 def verify(case, root):

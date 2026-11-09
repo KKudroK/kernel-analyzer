@@ -37,7 +37,8 @@ def main():
         'scope': 'Selected process and node-wide FD tables; current proc_mem_operations/private_data -> mm references and active ptrace links, not write history.',
     }
     try:
-        symbols = json.loads(args.symbols.read_bytes())['symbols']
+        from kernel_analyzer.common.linux import read_isf
+        symbols = read_isf(args.symbols)['symbols']
         symbol = symbols.get('proc_mem_operations')
         if not symbol:
             issues.issue('capability', 'ISF lacks proc_mem_operations; no pathname/PID guessing is used')
@@ -55,29 +56,44 @@ def main():
                 'task_address': hex(task),
                 'mm_address': hex(mm) if mm else None,
             })
-            if mm:
-                targets.setdefault(mm, []).append(pid)
-            try:
-                if layout.has('task_struct', 'ptrace') and layout.has('task_struct', 'parent'):
-                    pt_flags = reader.value(task, 'task_struct', 'ptrace')
-                    if pt_flags:
-                        tracer_task = reader.value(task, 'task_struct', 'parent')
-                        if tracer_task:
-                            tracer_pid = reader.base.i32(tracer_task + base.off('task_struct', 'pid'))
-                            tracer_comm = reader.base.comm(tracer_task)
-                            result['ptrace_links'].append({
-                                'tracer_pid': tracer_pid,
-                                'tracer_comm': tracer_comm,
-                                'tracer_task_address': hex(tracer_task),
-                                'target_pid': pid,
-                                'target_task_address': hex(task),
-                                'ptrace_flags': hex(pt_flags),
-                            })
-            except AnalysisError as error:
-                issues.issue('ptrace_check', error, pid=pid)
+            thread_spaces = []
+            for thread, tid in task_threads(reader, layout, task, pid, issues):
+                try:
+                    thread_mm = reader.value(thread, 'task_struct', 'mm')
+                    thread_spaces.append({'tid': tid, 'task_address': hex(thread), 'mm_address': hex(thread_mm) if thread_mm else None})
+                    if thread_mm and pid not in targets.setdefault(thread_mm, []):
+                        targets[thread_mm].append(pid)
+                except AnalysisError as error:
+                    issues.issue('thread_mm', error, pid=pid, tid=tid)
+                try:
+                    if layout.has('task_struct', 'ptrace') and layout.has('task_struct', 'parent'):
+                        pt_flags = reader.value(thread, 'task_struct', 'ptrace')
+                        if pt_flags:
+                            tracer_task = reader.value(thread, 'task_struct', 'parent')
+                            if tracer_task:
+                                tracer_tid = reader.base.i32(tracer_task + base.off('task_struct', 'pid'))
+                                tracer_pid = (
+                                    reader.base.i32(tracer_task + base.off('task_struct', 'tgid'))
+                                    if base.has('task_struct', 'tgid')
+                                    else reader.value(tracer_task, 'task_struct', 'tgid')
+                                )
+                                tracer_comm = reader.base.comm(tracer_task)
+                                result['ptrace_links'].append({
+                                    'tracer_pid': tracer_pid,
+                                    'tracer_tid': tracer_tid,
+                                    'tracer_comm': tracer_comm,
+                                    'tracer_task_address': hex(tracer_task),
+                                    'target_pid': pid,
+                                    'target_tid': tid,
+                                    'target_task_address': hex(thread),
+                                    'ptrace_flags': hex(pt_flags),
+                                })
+                except AnalysisError as error:
+                    issues.issue('ptrace_check', error, pid=pid, tid=tid)
+            result['processes'][-1]['thread_address_spaces'] = thread_spaces
 
         if expected_fops:
-            seen_files_structs = set()
+            seen_files_structs = {}
             all_tasks = list(tasks(reader, base, issues))
             # Inspect selected processes first, then other node tasks that might hold /proc/PID/mem to a target mm
             ordered_tasks = [
@@ -94,9 +110,15 @@ def main():
                         if is_selected:
                             issues.issue('memory_thread_files', error, pid=pid, tid=tid)
                         continue
-                    if not files_ptr or files_ptr in seen_files_structs:
+                    if not files_ptr:
                         continue
-                    seen_files_structs.add(files_ptr)
+                    if files_ptr in seen_files_structs:
+                        for previous in seen_files_structs[files_ptr]:
+                            if is_selected or previous['target_pids']:
+                                result['memory_access'].append(dict(previous, source_pid=pid, source_tid=tid,
+                                    source_task_address=hex(thread_addr), source_comm=reader.base.comm(leader_task)))
+                        continue
+                    seen_files_structs[files_ptr] = []
                     for fd, file in fds(reader, layout, thread_addr, issues if is_selected else Issues()):
                         try:
                             operations = reader.value(file, 'file', 'f_op')
@@ -108,8 +130,6 @@ def main():
                                 raise AnalysisError('proc_mem_operations has a non-procfs inode')
                             target_mm = reader.value(file, 'file', 'private_data')
                             target_pids = targets.get(target_mm, [])
-                            if not is_selected and not target_pids:
-                                continue
                             mode = reader.value(file, 'file', 'f_mode')
                             try:
                                 path = path_name(reader, layout, file + layout.off('file', 'f_path'))
@@ -117,11 +137,12 @@ def main():
                                 path = None
                                 if is_selected:
                                     issues.issue('memory_file_path', error, pid=pid, fd=fd)
-                            result['memory_access'].append({
+                            observed = {
                                 'source_pid': pid,
                                 'source_tid': tid,
                                 'source_comm': reader.base.comm(leader_task),
-                                'source_task_address': hex(leader_task),
+                                'source_task_address': hex(thread_addr),
+                                'path_context_task_address': hex(thread_addr),
                                 'fd': fd,
                                 'file_address': hex(file),
                                 'path': path,
@@ -134,7 +155,10 @@ def main():
                                 'writable': bool(mode & 2),
                                 'link_basis': 'file.f_op == proc_mem_operations; file.private_data == target task.mm',
                                 'write_completed': None,
-                            })
+                            }
+                            seen_files_structs[files_ptr].append(observed)
+                            if is_selected or target_pids:
+                                result['memory_access'].append(observed)
                         except AnalysisError as error:
                             if is_selected:
                                 issues.issue('memory_file', error, pid=pid, fd=fd)

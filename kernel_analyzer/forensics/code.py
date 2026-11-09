@@ -1,6 +1,8 @@
 """Inspect executable VMAs for private COW modifications and anonymous executable code."""
 from __future__ import annotations
 from kernel_analyzer.common.provenance import resolve_case_paths
+from kernel_analyzer.common.output import write_text_new
+from kernel_analyzer.common.limits import CODE_LIMITS, add_limits, selected
 import argparse
 import hashlib
 import json
@@ -11,7 +13,7 @@ from pathlib import Path
 from kernel_analyzer.common.core_reader import CoreIndex
 from kernel_analyzer.forensics.shared import (
     FD_FIELDS, Issues, PATH_FIELDS, SYMBOLS, cache_page, find_task,
-    merge_fields, open_capture, path_name, source_metadata,
+    address_space_groups, merge_fields, open_capture, path_name, source_metadata,
 )
 from kernel_analyzer.relations.kernel_io import AnalysisError, MissingBytes
 from kernel_analyzer.relations.memory_context import MEMORY_FIELDS, walk_vma_ranges
@@ -35,18 +37,18 @@ VM_READ = 0x1
 VM_WRITE = 0x2
 VM_EXEC = 0x4
 VM_SHARED = 0x8
-VM_SPECIAL = 0x00040000 | 0x00080000  # VM_DONTEXPAND | VM_DONTDUMP (used by vdso/vvar)
 
 PAGE_MAPPING_ANON = 0x1
 MAX_VMAS = 65536
 MAX_PAGES_PER_VMA = 16384
-MAX_COMPARED_PAGES = 256
+MAX_COMPARED_PAGES = 16384
 MAX_CHANGED_RANGES_PER_PAGE = 64
-MAX_ANON_EXEC_PAGES = 64
+MAX_ANON_EXEC_PAGES = 16384
 
 
 class CodeTamperingDetector:
-    def __init__(self, reader, base_layout, rel_layout, core_index: CoreIndex | None = None):
+    def __init__(self, reader, base_layout, rel_layout, core_index: CoreIndex | None = None, limits=None):
+        self.limits = dict(CODE_LIMITS, **(limits or {}))
         self.r = reader
         self.base = base_layout
         self.rel = rel_layout
@@ -95,17 +97,20 @@ class CodeTamperingDetector:
             raise AnalysisError(f'Invalid mm_struct.map_count {expected}')
         vmas = []
         seen = set()
-        for start, last, entry in walk_vma_ranges(self.r, self.rel, mm_addr, limit=MAX_VMAS):
-            if entry in seen:
-                raise AnalysisError('Duplicate VMA pointer in Maple tree')
-            seen.add(entry)
-            if self.r.value(entry, 'vm_area_struct', 'vm_mm') != mm_addr:
-                raise AnalysisError('VMA vm_mm backlink mismatch')
-            vma_start = self.r.value(entry, 'vm_area_struct', 'vm_start')
-            vma_end = self.r.value(entry, 'vm_area_struct', 'vm_end')
-            if vma_start != start or vma_end != last + 1 or vma_end <= vma_start:
-                raise AnalysisError('VMA range disagrees with Maple tree slot')
-            vmas.append(entry)
+        for start, last, entry in walk_vma_ranges(self.r, self.rel, mm_addr, limit=MAX_VMAS, report_error=lambda error, entry: self.issues.issue('vma_branch', error, entry=hex(entry))):
+            try:
+                if entry in seen:
+                    raise AnalysisError('Duplicate VMA pointer in Maple tree')
+                seen.add(entry)
+                if self.r.value(entry, 'vm_area_struct', 'vm_mm') != mm_addr:
+                    raise AnalysisError('VMA vm_mm backlink mismatch')
+                vma_start = self.r.value(entry, 'vm_area_struct', 'vm_start')
+                vma_end = self.r.value(entry, 'vm_area_struct', 'vm_end')
+                if vma_start != start or vma_end != last + 1 or vma_end <= vma_start:
+                    raise AnalysisError('VMA range disagrees with Maple tree slot')
+                vmas.append(entry)
+            except AnalysisError as error:
+                self.issues.issue('vma_metadata', error, entry=hex(entry))
         if len(vmas) != expected:
             self.issues.issue('vma_walk', f'Observed {len(vmas)} VMAs for map_count={expected}', mm_address=hex(mm_addr))
         return vmas
@@ -120,11 +125,13 @@ class CodeTamperingDetector:
         process_page = None
         memory_source = None
         try:
+            if phys_addr is None:
+                raise AnalysisError('Kernel page translation unavailable')
             process_page = self.r.memory.read(phys_addr, 4096)
             range_start, _, file_offset = self.r.memory.locate(phys_addr)
             memory_source = {
                 'source': 'resident_process_page',
-                'physical_address': hex(phys_addr),
+                'physical_address': hex(phys_addr) if phys_addr is not None else None,
                 'dump_file_offset': file_offset + phys_addr - range_start,
                 'sha256': hashlib.sha256(process_page).hexdigest(),
             }
@@ -144,7 +151,7 @@ class CodeTamperingDetector:
                     self.issues.issue('core_fallback', core_exc, virtual_address=hex(vaddr))
             if process_page is None:
                 result['error'] = f'Process page unavailable: {error}'
-                self.issues.issue('process_page_read', error, virtual_address=hex(vaddr), physical_address=hex(phys_addr))
+                self.issues.issue('process_page_read', error, virtual_address=hex(vaddr), physical_address=hex(phys_addr) if phys_addr is not None else None)
                 return result, None, None
 
         try:
@@ -188,7 +195,8 @@ class CodeTamperingDetector:
             'changed_ranges': ranges,
             'omitted_changed_ranges': omitted_ranges,
             'cache_source': cache_source,
-            'baseline_semantics': 'captured_file_page_cache_in_same_dump_not_trusted_external_binary',
+            'baseline_semantics': 'captured_file_page_cache_not_trusted_external_binary',
+            'comparison_time_relation': 'separate_core_and_kernel_collections' if memory_source.get('source') == 'poddump_core' else 'same_nonatomic_kernel_collection',
         })
         return result, memory_source, cache_source
 
@@ -197,42 +205,54 @@ class CodeTamperingDetector:
         is_write = bool(vm_flags & VM_WRITE)
         perms = f"{'r' if is_read else '-'}{'w' if is_write else '-'}{'x'}"
         page_count = (vma_end - vma_start) >> 12
-        capped = min(page_count, MAX_PAGES_PER_VMA)
-        if page_count > MAX_PAGES_PER_VMA:
-            self.issues.issue('anon_vma_page_limit', f'Capped anonymous exec VMA scan at {MAX_PAGES_PER_VMA} of {page_count} pages',
+        capped = min(page_count, self.limits["max_pages_per_vma"])
+        vma_page_limit_reached = page_count > self.limits["max_pages_per_vma"]
+        if page_count > self.limits["max_pages_per_vma"]:
+            self.issues.issue('anon_vma_page_limit', f'Capped anonymous exec VMA scan at {self.limits["max_pages_per_vma"]} of {page_count} pages',
                               vma_start=hex(vma_start), vma_end=hex(vma_end))
         present_pages = 0
         nonpresent_pages = 0
         writable_pte_pages = 0
         elf_header_pages = []
         sample_pages = []
+        sample_limit_reached = False
         for idx in range(capped):
             vaddr = vma_start + (idx << 12)
             try:
                 phys_addr, pte_writable = self.walk_page_table(pgd_phys, vaddr)
             except AnalysisError as error:
                 self.issues.issue('page_table_walk', error, virtual_address=hex(vaddr))
-                continue
+                phys_addr, pte_writable = None, None
             if phys_addr is None:
                 nonpresent_pages += 1
-                continue
-            present_pages += 1
+                if core_entry is None:
+                    continue
+            else:
+                present_pages += 1
             if pte_writable:
                 writable_pte_pages += 1
-            if len(sample_pages) >= MAX_ANON_EXEC_PAGES:
+            if len(sample_pages) >= self.limits["max_anon_exec_pages"]:
+                if not sample_limit_reached:
+                    self.issues.issue('anon_exec_sample_limit',
+                                      f'Only the first {self.limits["max_anon_exec_pages"]} present pages were sampled',
+                                      vma_start=hex(vma_start), vma_end=hex(vma_end))
+                    sample_limit_reached = True
                 continue
             raw_page = None
             source_info = None
             try:
+                if phys_addr is None:
+                    raise AnalysisError('Kernel page translation unavailable')
                 raw_page = self.r.memory.read(phys_addr, 4096)
                 range_start, _, file_offset = self.r.memory.locate(phys_addr)
                 source_info = {
                     'source': 'resident_process_page',
-                    'physical_address': hex(phys_addr),
+                    'physical_address': hex(phys_addr) if phys_addr is not None else None,
                     'dump_file_offset': file_offset + phys_addr - range_start,
                     'sha256': hashlib.sha256(raw_page).hexdigest(),
                 }
             except AnalysisError as error:
+                self.issues.issue('anonymous_page_read', error, virtual_address=hex(vaddr))
                 if core_entry is not None:
                     try:
                         core_bytes, core_meta = core_entry.open_core().read_contiguous_prefix(vaddr, 4096)
@@ -252,7 +272,7 @@ class CodeTamperingDetector:
             sample_pages.append({
                 'virtual_address': hex(vaddr),
                 'virtual_end': hex(vaddr + 4096),
-                'physical_address': hex(phys_addr),
+                'physical_address': hex(phys_addr) if phys_addr is not None else None,
                 'pte_writable': pte_writable,
                 'has_elf_magic': has_elf,
                 'preview_hex': raw_page[:64].hex() if raw_page else None,
@@ -266,12 +286,49 @@ class CodeTamperingDetector:
             'is_rwx_vma': is_write,
             'present_pages': present_pages,
             'nonpresent_pages': nonpresent_pages,
+            'pages_examined': capped,
+            'vma_page_limit_reached': vma_page_limit_reached,
+            'sampled_pages': len(sample_pages),
+            'sample_limit_reached': sample_limit_reached,
             'writable_pte_pages': writable_pte_pages,
             'elf_header_pages': elf_header_pages,
             'sample_pages': sample_pages,
         }
 
     def analyze_process(self, task_addr, pid):
+        groups = address_space_groups(self.r, self.rel, task_addr, pid, self.issues,
+                                      limit=self.limits['max_threads'])
+        self.compared_pages = 0
+        results = []
+        for mm, owners in groups.items():
+            representative = owners[0][0]
+            try:
+                result = self._analyze_address_space(representative, pid,
+                                                     allow_core=any(task == task_addr for task, _ in owners))
+            except AnalysisError as error:
+                self.issues.issue('address_space', error, mm_address=hex(mm))
+                result = {'mm_address': hex(mm) if mm else None, 'status': 'unavailable',
+                          'analysis_complete': False}
+            result['thread_owners'] = [{'task_address': hex(task), 'tid': tid} for task, tid in owners]
+            results.append(result)
+        primary = dict(results[0]) if results else {'status': 'unavailable'}
+        primary.update(pid=pid, task_address=hex(task_addr), address_spaces=results,
+                       summary_scope='all_observed_thread_address_spaces')
+        for name in ('tampered_regions', 'anonymous_exec_regions', 'suspicious_exec_files'):
+            primary[name] = [{**region, 'mm_address': result.get('mm_address'),
+                              'thread_owners': result['thread_owners']}
+                             for result in results for region in result.get(name, [])]
+        if any(result.get('status') == 'CODE_DIFFERS_FROM_CAPTURED_FILE_CACHE' for result in results):
+            primary['status'] = 'CODE_DIFFERS_FROM_CAPTURED_FILE_CACHE'
+        elif any(result.get('status') == 'ANONYMOUS_EXECUTABLE_MEMORY_OBSERVED' for result in results):
+            primary['status'] = 'ANONYMOUS_EXECUTABLE_MEMORY_OBSERVED'
+        primary['analysis_complete'] = bool(results) and all(result.get('analysis_complete') for result in results) and self.issues.error_count == 0
+        if not primary['analysis_complete'] and primary.get('status') in ('no_mm', 'NO_ANOMALOUS_EXEC_PAGES_OBSERVED'):
+            primary['status'] = 'CANDIDATE_PAGE_COMPARISON_INCOMPLETE'
+        primary.update(error_count=self.issues.error_count, errors=self.issues.errors)
+        return primary
+
+    def _analyze_address_space(self, task_addr, pid, *, allow_core=True):
         comm = self.r.base.comm(task_addr)
         mm_addr = self.r.value(task_addr, 'task_struct', 'mm')
         if not mm_addr:
@@ -280,13 +337,13 @@ class CodeTamperingDetector:
                     'analysis_complete': True, 'error_count': 0, 'errors': []}
 
         core_entry = None
-        if self.core_index is not None:
+        if self.core_index is not None and allow_core:
             start_boottime = None
             if self.base.has('task_struct', 'start_boottime'):
                 try:
                     start_boottime = self.r.base.u64(task_addr + self.base.off('task_struct', 'start_boottime'))
-                except AnalysisError:
-                    pass
+                except AnalysisError as error:
+                    self.issues.issue('core_process_identity', error, pid=pid, task_address=hex(task_addr))
             core_entry, _ = self.core_index.match_process(pid, start_boottime)
 
         pgd_virt = self.r.value(mm_addr, 'mm_struct', 'pgd')
@@ -295,21 +352,27 @@ class CodeTamperingDetector:
         if self.rel.has('mm_struct', 'context.vdso'):
             try:
                 vdso_addr = self.r.value(mm_addr, 'mm_struct', 'context.vdso')
-            except AnalysisError:
+            except AnalysisError as error:
+                self.issues.issue('vdso_address', error, pid=pid, mm_address=hex(mm_addr))
                 vdso_addr = 0
 
         vmas = self.walk_vmas(mm_addr)
         tampered_regions = []
         anonymous_exec_regions = []
         suspicious_exec_files = []
-        compared_pages = 0
 
         for vma in vmas:
-            vma_start = self.r.value(vma, 'vm_area_struct', 'vm_start')
-            vma_end = self.r.value(vma, 'vm_area_struct', 'vm_end')
-            vm_flags = self.r.value(vma, 'vm_area_struct', 'vm_flags')
-            vm_file = self.r.value(vma, 'vm_area_struct', 'vm_file')
-            vm_pgoff = self.r.value(vma, 'vm_area_struct', 'vm_pgoff')
+            try:
+                vma_start = self.r.value(vma, 'vm_area_struct', 'vm_start')
+                vma_end = self.r.value(vma, 'vm_area_struct', 'vm_end')
+                vm_flags = self.r.value(vma, 'vm_area_struct', 'vm_flags')
+                vm_file = self.r.value(vma, 'vm_area_struct', 'vm_file')
+                vm_pgoff = self.r.value(vma, 'vm_area_struct', 'vm_pgoff')
+                if not 0 <= vma_start < vma_end <= 1 << 56:
+                    raise AnalysisError('Invalid executable VMA bounds')
+            except AnalysisError as error:
+                self.issues.issue('vma_fields', error, vma_address=hex(vma))
+                continue
 
             is_exec = bool(vm_flags & VM_EXEC)
             if not is_exec:
@@ -317,7 +380,7 @@ class CodeTamperingDetector:
 
             if not vm_file:
                 # Exclude kernel-mapped special VMAs such as [vdso]
-                if (vdso_addr and vma_start == vdso_addr) or (vm_flags & VM_SPECIAL):
+                if vdso_addr and vma_start == vdso_addr:
                     continue
                 anon_info = self.inspect_anonymous_exec_vma(vma_start, vma_end, vm_flags, pgd_phys, core_entry)
                 anonymous_exec_regions.append(anon_info)
@@ -333,13 +396,14 @@ class CodeTamperingDetector:
                 file_path = '<unreadable_path>'
                 self.issues.issue('vma_file_path', error, vma_address=hex(vma), file_address=hex(vm_file))
 
-            unlinked = False
+            unlinked = None
             try:
                 inode = self.r.value(vm_file, 'file', 'f_inode')
-                if inode:
-                    unlinked = self.r.value(inode, 'inode', 'i_nlink') == 0
-            except AnalysisError:
-                pass
+                if not inode:
+                    raise AnalysisError('Mapped file has no readable inode identity')
+                unlinked = self.r.value(inode, 'inode', 'i_nlink') == 0
+            except AnalysisError as error:
+                self.issues.issue('executable_link_count', error, file_address=hex(vm_file))
             if unlinked or file_path.startswith(('/memfd:', '/dev/shm/', '/tmp/', '/var/tmp/')):
                 suspicious_exec_files.append({
                     'vma_start': hex(vma_start),
@@ -353,32 +417,37 @@ class CodeTamperingDetector:
             anomalous_pages = []
             nonpresent_pages = 0
             page_count = (vma_end - vma_start) >> 12
-            if page_count > MAX_PAGES_PER_VMA:
-                self.issues.issue('vma_page_limit', f'Capped VMA page scan at {MAX_PAGES_PER_VMA} of {page_count} pages',
+            if page_count > self.limits["max_pages_per_vma"]:
+                self.issues.issue('vma_page_limit', f'Capped VMA page scan at {self.limits["max_pages_per_vma"]} of {page_count} pages',
                                   vma_start=hex(vma_start), vma_end=hex(vma_end))
-                vma_end = vma_start + (MAX_PAGES_PER_VMA << 12)
+                vma_end = vma_start + (self.limits["max_pages_per_vma"] << 12)
             for vaddr in range(vma_start, vma_end, 4096):
                 try:
                     phys_addr, pte_writable = self.walk_page_table(pgd_phys, vaddr)
                     if phys_addr is None:
                         nonpresent_pages += 1
-                        continue
-                    is_anon_cow = self.is_page_anonymous(phys_addr)
                 except AnalysisError as error:
                     self.issues.issue('page_table_walk', error, virtual_address=hex(vaddr))
-                    continue
+                    phys_addr, pte_writable = None, None
+                is_anon_cow = None
+                if phys_addr is not None:
+                    try:
+                        is_anon_cow = self.is_page_anonymous(phys_addr)
+                    except AnalysisError as error:
+                        self.issues.issue('page_classification', error, virtual_address=hex(vaddr),
+                                          physical_address=hex(phys_addr))
 
-                if is_anon_cow or pte_writable:
+                if is_anon_cow or pte_writable or (phys_addr is not None and is_anon_cow is None) or (phys_addr is None and core_entry is not None):
                     page_record = {
                         'virtual_address': hex(vaddr),
                         'virtual_end': hex(vaddr + 4096),
-                        'physical_address': hex(phys_addr),
+                        'physical_address': hex(phys_addr) if phys_addr is not None else None,
                         'offset_in_file': hex((vm_pgoff << 12) + (vaddr - vma_start)),
                         'is_anonymous_copy_on_write': is_anon_cow,
                         'pte_writable': pte_writable,
                     }
-                    if compared_pages < MAX_COMPARED_PAGES:
-                        compared_pages += 1
+                    if self.compared_pages < self.limits["max_compared_pages"]:
+                        self.compared_pages += 1
                         comparison, memory_source, cache_source = self.compare_with_file_cache(
                             vma_start, vm_file, vm_pgoff, vaddr, phys_addr, core_entry)
                         page_record['comparison'] = comparison
@@ -387,7 +456,7 @@ class CodeTamperingDetector:
                         if cache_source:
                             page_record['cache_source'] = cache_source
                     else:
-                        page_record['comparison'] = {'status': 'skipped_limit', 'limit': MAX_COMPARED_PAGES}
+                        page_record['comparison'] = {'status': 'skipped_limit', 'limit': self.limits["max_compared_pages"]}
                         self.issues.issue('page_comparison_limit', 'Reached compared page cap', virtual_address=hex(vaddr))
                     anomalous_pages.append(page_record)
 
@@ -444,23 +513,25 @@ def main(argv=None):
                         help='Optional PodDump directory, manifest.json, or .core file')
     parser.add_argument('--json', action='store_true', help='Output JSON to stdout')
     parser.add_argument('--output', type=Path, help='Output JSON path')
+    add_limits(parser, CODE_LIMITS)
     args = parser.parse_args(argv)
     case = resolve_case_paths(case=args.case, symbols=args.symbols, dump=args.dump, isf=args.isf)
 
     lime, base_layout, rel_layout, reader = open_capture(case['dump'], case['isf'], REQUIRED_FIELDS)
     try:
         core_index = CoreIndex.from_paths(args.core_dir, case_dir=case.get('case')) if args.core_dir or case.get('case') else None
-        detector = CodeTamperingDetector(reader, base_layout, rel_layout, core_index=core_index)
+        detector = CodeTamperingDetector(reader, base_layout, rel_layout, core_index=core_index, limits=selected(args, CODE_LIMITS))
         task_addr = find_task(reader, base_layout, args.pid, detector.issues)
         if not task_addr:
             print(f'Error: PID {args.pid} not found in kernel task list.', file=sys.stderr)
             return 1
 
         result = detector.analyze_process(task_addr, args.pid)
+        result['analysis_limits'] = detector.limits
         result['source'] = source_metadata(case['dump'], case['isf'], reader, __file__)
         output_str = json.dumps(result, indent=2, ensure_ascii=False)
         if args.output:
-            args.output.write_text(output_str + '\n', encoding='utf-8')
+            write_text_new(args.output, output_str + '\n')
         else:
             print(output_str)
         return 0 if result['analysis_complete'] else 2

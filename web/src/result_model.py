@@ -46,7 +46,7 @@ class ResultModel:
             spaces = p.get('address_spaces') or []
             add('processes',pid,{'pid':int(pid),'name':p.get('process_name'),'parent':p.get('host_ppid'),
                 'container_pid':p.get('namespace_pid'),'pod_uid':p.get('pod_uid'),'container_id':p.get('container_id'),
-                'fds':len(fds),'threads':len(p.get('threads',[])),'mappings':sum(len(s.get('mappings',[])) for s in spaces)},p)
+                'fds':len(fds),'threads':len(p.get('threads') or []),'mappings':sum(len(s.get('mappings') or []) for s in spaces)},p)
             for group in ('files','network','ipc'):
                 for i,use in enumerate(p.get(group) or []):
                     f = resolve_file(self.rel,use,pid=pid)
@@ -214,19 +214,16 @@ class ResultModel:
         extents=[]; budget=65536
         with self._case.image.open('rb') as image:
             for plan in plans:
-                if plan['bytes']>budget:
+                if budget <= 0:
                     extents.append({'file_offset':plan['file_offset'],'bytes':plan['bytes'],'status':'preview_budget_exceeded'})
                     continue
-                verify_plan(self._case,image,plan)
-                raw=bytearray()
-                for chunk in plan['source_chunks']:
-                    for span in self._case.spans(int(chunk['physical_address'],16),chunk['bytes']):
-                        if span['status']!='selected': raise ValueError('Preview source bytes were not collected')
-                        image.seek(int(span['file_offset'],16)); raw.extend(image.read(span['bytes']))
-                if len(raw)!=plan['bytes'] or hashlib.sha256(raw).hexdigest()!=plan['sha256']: raise ValueError('Preview hash differs from source')
+                # Verify the whole source in bounded chunks; retain only the display prefix.
+                raw=verify_plan(self._case,image,plan,prefix_limit=budget)
                 try: text=raw.decode('utf-8') if b'\0' not in raw else None
                 except UnicodeDecodeError: text=None
-                extents.append({'file_offset':plan['file_offset'],'bytes':len(raw),'sha256':plan['sha256'],
+                extents.append({'file_offset':plan['file_offset'],'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),
+                                'source_extent_sha256':plan['sha256'],'source_extent_bytes':plan['bytes'],
+                                'truncated':len(raw)<plan['bytes'],
                                 'text':text,'hex':raw.hex(),'status':'verified_source_extent'})
                 budget-=len(raw)
         return {'extents':extents,'missing_ranges':row.get('missing_file_ranges',[]),'preview_limit_bytes':65536,

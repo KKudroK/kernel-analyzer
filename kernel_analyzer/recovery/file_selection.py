@@ -341,3 +341,5 @@ def cli(argv=None):
     finally:
         if backend is not None:
             backend.close()
+        if case is not None:
+            case.close()

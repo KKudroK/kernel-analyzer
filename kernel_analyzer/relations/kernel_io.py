@@ -23,6 +23,7 @@ KERNEL_IMAGE_BASE = 0xFFFFFFFF80000000
 U32 = struct.Struct('<I')
 I32 = struct.Struct('<i')
 U64 = struct.Struct('<Q')
+I64 = struct.Struct('<q')
 PAIR = struct.Struct('<QQ')
 LIME_HEADER = struct.Struct('<IIQQQ')
 COLUMNS = ('process_name', 'host_pid', 'host_ppid', 'namespace_pid',
@@ -342,11 +343,14 @@ class KernelReader:
         self.memory, self.layout = memory, layout
         delta = lambda name: layout.symbols[name] - layout.symbols['init_task']
         self.init_physical = init_physical
-        self.phys_base = memory.unpack(init_physical + delta('phys_base'), U64)[0]
+        # Linux adds phys_base to (VA - __START_KERNEL_map) in unsigned
+        # 64-bit arithmetic. Independent physical/virtual KASLR can make this
+        # displacement negative (represented as a wrapped unsigned long).
+        self.phys_base = memory.unpack(init_physical + delta('phys_base'), I64)[0]
         self.direct_base = memory.unpack(init_physical + delta('page_offset_base'), U64)[0]
-        if not (self.phys_base < 1 << 52 and self.phys_base % 0x200000 == 0):
+        if not (-(1 << 31) < self.phys_base < 1 << 52 and self.phys_base % 0x200000 == 0):
             raise AnalysisError('Invalid x86-64 phys_base')
-        self.init_virtual = KERNEL_IMAGE_BASE + init_physical - self.phys_base
+        self.init_virtual = (KERNEL_IMAGE_BASE + init_physical - self.phys_base) & 0xFFFFFFFFFFFFFFFF
         self.slide = self.init_virtual - layout.symbols['init_task']
         if self.slide < 0 or self.slide >= 1 << 31 or self.slide % 0x200000:
             raise AnalysisError('Invalid x86-64 kernel virtual slide')
@@ -378,7 +382,7 @@ class KernelReader:
 
     def physical(self, address: int) -> int:
         if KERNEL_IMAGE_BASE <= address < (1 << 64):
-            return address - KERNEL_IMAGE_BASE + self.phys_base
+            return (address - KERNEL_IMAGE_BASE + self.phys_base) & 0xFFFFFFFFFFFFFFFF
         if self.direct_base <= address < self.direct_base + self.direct_span:
             return address - self.direct_base
         raise MissingBytes(f'Unsupported virtual mapping {address:#x}; no page-table fallback')
@@ -449,6 +453,7 @@ def bootstrap(memory: SparseLime, layout: Layout, cache: Cache,
     comm_offset = layout.off('task_struct', 'comm')
     residue = (layout.symbols['init_task'] - KERNEL_IMAGE_BASE + comm_offset) % alignment
     marker = b'swapper/0\0'
+    rejected, rejection_samples = 0, []
     for start, end, offset in memory.ranges:
         position = start + (residue - start) % alignment
         while position < end:
@@ -465,14 +470,19 @@ def bootstrap(memory: SparseLime, layout: Layout, cache: Cache,
                 try:
                     physical = position - comm_offset
                     reader = KernelReader(memory, layout, physical)
-                except (AnalysisError, struct.error):
+                except (AnalysisError, struct.error) as exc:
+                    rejected += 1
+                    if len(rejection_samples) < 8:
+                        rejection_samples.append(f'{position - comm_offset:#x}: {exc}')
                     position += alignment
                     continue
                 cache.put('bootstrap', identity, {'init_physical': physical})
                 return reader, False
             position += alignment
+    detail = '; '.join(rejection_samples) if rejected else 'no matching init_task.comm at expected alignment'
     raise AnalysisError('Cannot find a validated init_task. The image may omit bootstrap '
-                        'pages, use different symbols, or use an unsupported architecture.')
+                        'pages, use different symbols, or use an unsupported architecture. '
+                        f'Rejected matching candidates: {rejected}. {detail}')
 
 
 # ---- Resource symbol layout ----

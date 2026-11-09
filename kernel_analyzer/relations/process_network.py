@@ -2,6 +2,7 @@
 from __future__ import annotations
 import ipaddress
 import struct
+from kernel_analyzer.common.socket_payload import PayloadLayoutError, tcp_window, udp_window, unix_window
 from collections import defaultdict
 from kernel_analyzer.relations.kernel_io import (AnalysisError, FieldAccess, ContentCapture, content_layout,
                        page_physical)
@@ -47,19 +48,33 @@ class SocketContents:
         if a.value(head, 'sk_buff_head', 'prev') != prev or a.value(head, 'sk_buff_head', 'qlen') != len(seen):
             raise AnalysisError('Socket queue tail/length mismatch')
 
-    def tree(self, root):
+    def tree(self, root, errors=None):
         todo, seen = [(root, 0)], set()
         while todo:
             node, parent = todo.pop()
             if not node:
                 continue
-            if node in seen or len(seen) >= self.budget.nodes:
-                raise AnalysisError('Socket skb tree cycle/node limit')
-            seen.add(node)
-            if self.a.value(node, 'rb_node', '__rb_parent_color') & ~3 != parent:
-                raise AnalysisError('Socket skb tree parent mismatch')
-            yield node - self.l.off('sk_buff', 'rbnode')
-            todo.extend((self.a.value(node, 'rb_node', field), node) for field in ('rb_right', 'rb_left'))
+            if len(seen) >= self.budget.nodes:
+                raise AnalysisError('Socket skb tree node limit')
+            try:
+                if node in seen:
+                    raise AnalysisError('Socket skb tree cycle')
+                seen.add(node)
+                if self.a.value(node, 'rb_node', '__rb_parent_color') & ~3 != parent:
+                    raise AnalysisError('Socket skb tree parent mismatch')
+                yield node - self.l.off('sk_buff', 'rbnode')
+            except AnalysisError as exc:
+                if errors is None:
+                    raise
+                errors.append(f'Socket skb branch at {node:#x}: {exc}')
+                continue
+            for field in ('rb_right', 'rb_left'):
+                try:
+                    todo.append((self.a.value(node, 'rb_node', field), node))
+                except AnalysisError as exc:
+                    if errors is None:
+                        raise
+                    errors.append(f'Socket skb child at {node:#x}.{field}: {exc}')
 
     def pieces(self, skb, seen=None, depth=0):
         """skb_copy_bits layout, with separate physical provenance for fragments."""
@@ -117,33 +132,19 @@ class SocketContents:
             if socket.get('protocol') == 'tcp':
                 cb = skb + l.off('sk_buff', 'cb')
                 begin, finish, flags = (a.value(cb, 'tcp_skb_cb', f) for f in ('seq', 'end_seq', 'tcp_flags'))
-                syn, fin = bool(flags & 2), bool(flags & 1)
-                if ((finish - begin) & 0xffffffff) != length + syn + fin:
-                    raise AnalysisError('TCP control sequence differs from skb payload length')
-                data_seq = (begin + syn) & 0xffffffff
-                out.update(seq=begin, end_seq=finish, data_seq=data_seq, tcp_flags=flags)
-                if role == 'receive_unread':
-                    delta = (seq['copied_seq'] - data_seq) & 0xffffffff
-                    start = min(length, delta) if delta < 1 << 31 else 0
-                elif role in ('send_queue', 'retransmit_queue'):
-                    delta = (seq['snd_una'] - data_seq) & 0xffffffff
-                    start = min(length, delta) if delta < 1 << 31 else 0
-                out['payload_seq'] = (data_seq + start) & 0xffffffff
+                start, meta = tcp_window(length, begin, finish, flags, role,
+                    copied_seq=seq['copied_seq'], snd_una=seq['snd_una'])
+                out.update(meta)
             elif socket.get('family') == 1 and socket.get('socket_type') == 1:
-                start = a.value(skb + l.off('sk_buff', 'cb'), 'unix_skb_parms', 'consumed')
-                if start > length:
-                    raise AnalysisError('UNIX consumed count exceeds skb length')
+                start, meta = unix_window(length, socket['socket_type'],
+                    a.value(skb + l.off('sk_buff', 'cb'), 'unix_skb_parms', 'consumed'))
+                out.update(meta)
             elif socket.get('protocol') == 'udp':
                 data, head = (a.value(skb, 'sk_buff', f) for f in ('data', 'head'))
                 transport = a.value(skb, 'sk_buff', 'transport_header' if l.has('sk_buff', 'transport_header') else 'headers.transport_header')
                 header = head + transport
-                src, dst, udp_length, checksum = struct.unpack('!4H', self.r.read(header, 8))
-                if udp_length < 8 or data < header or data > header + 8:
-                    raise AnalysisError('Unsupported UDP header/data placement')
-                start = max(0, header + 8 - data)
-                if length - start != udp_length - 8:
-                    raise AnalysisError('UDP aggregate/length mismatch; no single datagram asserted')
-                out.update(source_port=src, destination_port=dst, udp_length=udp_length)
+                start, meta = udp_window(length, data, head, transport, self.r.read(header, 8))
+                out.update(meta)
             out.update(skb_length=length, consumed_prefix_bytes=start, payload_length=end - start)
             for off, n, address, physical, source in self.pieces(skb):
                 if start > 0:
@@ -156,7 +157,7 @@ class SocketContents:
                     capture.read(address + lo - off, hi - lo, lo - start, physical=physical,
                                  queue=role, packet_address=hex(skb), **source)
             out['layout_complete'] = True
-        except AnalysisError as exc:
+        except (AnalysisError, PayloadLayoutError) as exc:
             out.update(layout_complete=False, error=str(exc))
         out['extent_indices'] = list(range(first, len(capture.extents)))
         return out
@@ -187,13 +188,13 @@ class SocketContents:
             if udp:
                 queues.append(('udp_reader_queue', sk + self.l.off('udp_sock', 'reader_queue'), False))
             for role, root, tree in queues:
-                q = {'role': role, 'address': hex(root), 'complete': False, 'packet_count': 0}
+                q = {'role': role, 'address': hex(root), 'complete': False, 'packet_count': 0, 'errors': []}
                 out['queues'].append(q)
                 try:
-                    for skb in (self.tree(root) if tree else self.queue(root)):
+                    for skb in (self.tree(root, q['errors']) if tree else self.queue(root)):
                         out['packets'].append(self.packet(skb, role, socket, capture, out['sequences']))
                         q['packet_count'] += 1
-                    q['complete'] = True
+                    q['complete'] = not q['errors']
                 except AnalysisError as exc:
                     q['error'] = str(exc)
         except AnalysisError as exc:

@@ -1,6 +1,7 @@
 """Track memfd-named tmpfs objects across FD tables, VMAs, and address_space.i_mmap."""
 from __future__ import annotations
 from kernel_analyzer.common.provenance import resolve_case_paths
+from kernel_analyzer.common.output import write_text_new
 import argparse
 import hashlib
 import json
@@ -8,6 +9,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from kernel_analyzer.common.core_reader import CoreIndex
 from kernel_analyzer.forensics.shared import (
     FD_FIELDS, Issues, PATH_FIELDS, SYMBOLS, cache_page, fds, find_task,
     merge_fields, open_capture, path_name, source_metadata, task_threads, tasks,
@@ -32,16 +34,33 @@ MAX_VMAS = 65536
 
 
 class MemfdTracker:
-    def __init__(self, reader, base_layout, rel_layout):
+    def __init__(self, reader, base_layout, rel_layout, core_index: CoreIndex | None = None):
         self.r = reader
         self.base = base_layout
         self.rel = rel_layout
+        self.core_index = core_index
         self.issues = Issues()
         self.mm_to_procs = defaultdict(list)
         self.object_to_fds = defaultdict(list)
         self.proc_fd_complete = {}
         self.fd_index_complete = True
         self.build_global_fd_index()
+
+    def _core_entry_for_peer(self, pid, thread_owners):
+        if self.core_index is None:
+            return None
+        leader_owner = next((o for o in thread_owners if o.get('tid') == pid), None)
+        if leader_owner is None:
+            return None
+        start_boottime = None
+        if self.base.has('task_struct', 'start_boottime'):
+            try:
+                task_addr = int(leader_owner['task_address'], 16)
+                start_boottime = self.r.base.u64(task_addr + self.base.off('task_struct', 'start_boottime'))
+            except AnalysisError as error:
+                self.issues.issue('core_process_identity', error, pid=pid, task_address=leader_owner['task_address'])
+        core_entry, _ = self.core_index.match_process(pid, start_boottime)
+        return core_entry
 
     def _object_key(self, file_ptr):
         inode = self.r.value(file_ptr, 'file', 'f_inode')
@@ -54,18 +73,21 @@ class MemfdTracker:
 
     def build_global_fd_index(self):
         for task_addr, pid in tasks(self.r, self.base, self.issues):
-            comm = self.r.base.comm(task_addr)
             try:
-                mm = self.r.value(task_addr, 'task_struct', 'mm')
-                if mm:
-                    self.mm_to_procs[mm].append((pid, comm, task_addr))
+                comm = self.r.base.comm(task_addr)
             except AnalysisError as error:
-                self.fd_index_complete = False
-                self.issues.issue('process_mm', error, pid=pid, task_address=hex(task_addr))
-
+                comm = None
+                self.issues.issue('process_comm', error, pid=pid, task_address=hex(task_addr))
             before = self.issues.error_count
             seen_files_structs = set()
             for thread_addr, tid in task_threads(self.r, self.rel, task_addr, pid, self.issues):
+                try:
+                    mm = self.r.value(thread_addr, 'task_struct', 'mm')
+                    if mm:
+                        self.mm_to_procs[mm].append((pid, comm, thread_addr, tid))
+                except AnalysisError as error:
+                    self.fd_index_complete = False
+                    self.issues.issue('thread_mm', error, pid=pid, tid=tid)
                 try:
                     files_ptr = self.r.value(thread_addr, 'task_struct', 'files')
                 except AnalysisError as error:
@@ -127,15 +149,16 @@ class MemfdTracker:
                 stack.append(right)
         return vmas
 
-    def _preview(self, mm_addr, vma_start, vm_pgoff, mapping, inode, size):
+    def _preview(self, mm_addr, vma_start, vm_pgoff, mapping, inode, size, core_entry=None):
         preview = {'virtual_address': hex(vma_start), 'file_offset': vm_pgoff * 4096}
-        try:
-            pgd_virt = self.r.value(mm_addr, 'mm_struct', 'pgd')
-            pgd_phys = self.r.base.translate_kernel(pgd_virt)
-            length = min(64, max(0, size - vm_pgoff * 4096)) if size else 64
-            if length == 0:
-                preview['mapping_memory'] = {'status': 'empty_at_offset', 'length': 0}
-            else:
+        length = min(64, max(0, size - vm_pgoff * 4096)) if size else 64
+        if length == 0:
+            preview['mapping_memory'] = {'status': 'empty_at_offset', 'length': 0}
+        else:
+            kernel_error = None
+            try:
+                pgd_virt = self.r.value(mm_addr, 'mm_struct', 'pgd')
+                pgd_phys = self.r.base.translate_kernel(pgd_virt)
                 runs = list(walk_user_pages(self.r, pgd_phys, vma_start, length))
                 if runs and runs[0][0] == 'page':
                     _, va, pa, n, _ = runs[0]
@@ -143,6 +166,7 @@ class MemfdTracker:
                     range_start, _, file_offset = self.r.memory.locate(pa)
                     preview['mapping_memory'] = {
                         'status': 'collected',
+                        'source': 'resident_process_page',
                         'virtual_address': hex(va),
                         'physical_address': hex(pa),
                         'dump_file_offset': file_offset + pa - range_start,
@@ -152,9 +176,32 @@ class MemfdTracker:
                     }
                 else:
                     preview['mapping_memory'] = {'status': runs[0][0] if runs else 'unmapped'}
-        except AnalysisError as error:
-            preview['mapping_memory'] = {'status': 'unavailable', 'error': str(error)}
-            self.issues.issue('memfd_mapping_preview', error, mm_address=hex(mm_addr), virtual_address=hex(vma_start))
+            except AnalysisError as error:
+                kernel_error = error
+
+            if 'mapping_memory' not in preview or preview['mapping_memory'].get('status') != 'collected':
+                if core_entry is not None:
+                    try:
+                        core_bytes, core_meta = core_entry.open_core().read_contiguous_prefix(vma_start, length)
+                        if len(core_bytes) > 0:
+                            miss_reason = str(kernel_error) if kernel_error is not None else preview.get('mapping_memory', {}).get('status', 'unmapped')
+                            preview['mapping_memory'] = {
+                                **core_entry.provenance(),
+                                'status': 'collected',
+                                'virtual_address': hex(vma_start),
+                                'core_file_offset': core_meta['extents'][0]['core_file_offset'],
+                                'length': len(core_bytes),
+                                'data_hex': core_bytes.hex(),
+                                'sha256': hashlib.sha256(core_bytes).hexdigest(),
+                                'kernel_page_miss_reason': miss_reason,
+                            }
+                            kernel_error = None
+                    except Exception as core_exc:
+                        self.issues.issue('core_fallback', core_exc, virtual_address=hex(vma_start))
+
+            if kernel_error is not None:
+                preview['mapping_memory'] = {'status': 'unavailable', 'error': str(kernel_error)}
+                self.issues.issue('memfd_mapping_preview', kernel_error, mm_address=hex(mm_addr), virtual_address=hex(vma_start))
 
         try:
             cache_bytes, cache_source = cache_page(self.r, self.rel, mapping, inode, vm_pgoff)
@@ -174,11 +221,17 @@ class MemfdTracker:
 
     def analyze_process(self, target_task_addr, target_pid):
         comm = self.r.base.comm(target_task_addr)
-        target_mm = self.r.value(target_task_addr, 'task_struct', 'mm')
+        target_mms = set()
         candidate_files = {}
 
         seen_files_structs = set()
         for thread_addr, _tid in task_threads(self.r, self.rel, target_task_addr, target_pid, self.issues):
+            try:
+                mm = self.r.value(thread_addr, 'task_struct', 'mm')
+                if mm:
+                    target_mms.add(mm)
+            except AnalysisError as error:
+                self.issues.issue('target_thread_mm', error, pid=target_pid, tid=_tid)
             try:
                 files_ptr = self.r.value(thread_addr, 'task_struct', 'files')
             except AnalysisError as error:
@@ -193,9 +246,9 @@ class MemfdTracker:
                 except AnalysisError as error:
                     self.issues.issue('target_fd_file', error, pid=target_pid, file_address=hex(file_ptr))
 
-        if target_mm:
+        for target_mm in sorted(target_mms):
             try:
-                for _, _, vma in walk_vma_ranges(self.r, self.rel, target_mm, limit=MAX_VMAS):
+                for _, _, vma in walk_vma_ranges(self.r, self.rel, target_mm, limit=MAX_VMAS, report_error=lambda error, entry: self.issues.issue('vma_branch', error, entry=hex(entry))):
                     vm_file = self.r.value(vma, 'vm_area_struct', 'vm_file')
                     if vm_file:
                         candidate_files[self._object_key(vm_file)] = vm_file
@@ -208,13 +261,25 @@ class MemfdTracker:
                 is_memfd, path, s_magic, _, _ = self._is_memfd_file(file_ptr)
                 if not is_memfd:
                     continue
-                size = self.r.value(inode, 'inode', 'i_size')
-                nrpages = self.r.value(mapping, 'address_space', 'nrpages')
-                vmas = self._traverse_i_mmap(mapping, mapping)
+
             except AnalysisError as error:
                 self.issues.issue('memfd_object', error, file_address=hex(file_ptr), inode_address=hex(inode), mapping_address=hex(mapping))
                 continue
 
+            size = nrpages = None
+            try:
+                size = self.r.value(inode, 'inode', 'i_size')
+                nrpages = self.r.value(mapping, 'address_space', 'nrpages')
+            except AnalysisError as error:
+                self.issues.issue('memfd_size', error, inode_address=hex(inode))
+
+            mapping_status = 'complete'
+            try:
+                vmas = self._traverse_i_mmap(mapping, mapping)
+            except AnalysisError as error:
+                vmas = []
+                mapping_status = 'unavailable'
+                self.issues.issue('memfd_shared_mappings', error, inode_address=hex(inode), mapping_address=hex(mapping))
             fd_holders = self.object_to_fds.get((inode, mapping), [])
             sharing_peers = []
             for vma in vmas:
@@ -241,12 +306,17 @@ class MemfdTracker:
                 perms.append('SHARED' if is_shared else 'PRIVATE')
 
                 procs = self.mm_to_procs.get(vm_mm, [])
-                for p_pid, p_comm, _ in procs:
+                owner_groups = {}
+                for p_pid, p_comm, p_task, p_tid in procs:
+                    owner_groups.setdefault((p_pid,p_comm),[]).append({'tid':p_tid,'task_address':hex(p_task)})
+                for (p_pid, p_comm), thread_owners in owner_groups.items():
                     open_fds = sorted({x['fd'] for x in fd_holders if x['pid'] == p_pid})
                     fd_complete = self.proc_fd_complete.get(p_pid, False)
+                    peer_core_entry = self._core_entry_for_peer(p_pid, thread_owners)
                     sharing_peers.append({
                         'pid': p_pid,
                         'comm': p_comm,
+                        'thread_owners': thread_owners,
                         'mm_address': hex(vm_mm),
                         'vma_address': hex(vma),
                         'vma_range': f'{hex(vm_start)}-{hex(vm_end)}',
@@ -258,10 +328,10 @@ class MemfdTracker:
                         'open_fds': open_fds,
                         'fd_index_complete_for_process': fd_complete,
                         'fd_observation': 'OPEN_FD_OBSERVED' if open_fds else ('NO_OPEN_FD_IN_OBSERVED_TABLE' if fd_complete else 'FD_TABLE_INCOMPLETE'),
-                        'preview': self._preview(vm_mm, vm_start, vm_pgoff, mapping, inode, size),
+                        'preview': self._preview(vm_mm, vm_start, vm_pgoff, mapping, inode, size, core_entry=peer_core_entry),
                     })
 
-            cache_preview = {'status': 'empty_file' if not size else 'unavailable', 'data_hex': ''}
+            cache_preview = {'status': 'empty_file' if size == 0 else 'unavailable', 'data_hex': ''}
             if size:
                 try:
                     cache_bytes, cache_source = cache_page(self.r, self.rel, mapping, inode, 0)
@@ -290,6 +360,7 @@ class MemfdTracker:
                 'open_fd_holders': fd_holders,
                 'fd_index_complete': self.fd_index_complete,
                 'mapped_vma_count': len(sharing_peers),
+                'mapping_status': mapping_status,
                 'sharing_processes_count': len(set(p['pid'] for p in sharing_peers)),
                 'sharing_peers': sharing_peers,
                 'peers': sharing_peers,
@@ -328,7 +399,8 @@ def main(argv=None):
 
     lime, base_layout, rel_layout, reader = open_capture(case['dump'], case['isf'], REQUIRED_FIELDS)
     try:
-        tracker = MemfdTracker(reader, base_layout, rel_layout)
+        core_index = CoreIndex.from_paths(args.core_dir, case_dir=case.get('case')) if args.core_dir or case.get('case') else None
+        tracker = MemfdTracker(reader, base_layout, rel_layout, core_index=core_index)
         task_addr = find_task(reader, base_layout, args.pid, tracker.issues)
         if not task_addr:
             print(f'Error: PID {args.pid} not found.', file=sys.stderr)
@@ -337,7 +409,7 @@ def main(argv=None):
         result['source'] = source_metadata(case['dump'], case['isf'], reader, __file__)
         out = json.dumps(result, indent=2, ensure_ascii=False)
         if args.output:
-            args.output.write_text(out + '\n', encoding='utf-8')
+            write_text_new(args.output, out + '\n')
         else:
             print(out)
         return 0 if result['analysis_complete'] else 2

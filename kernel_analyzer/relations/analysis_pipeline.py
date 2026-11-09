@@ -306,10 +306,11 @@ def analyze_dump(dump_path, symbols, manifests=None, pids=None, cache_dir=None,
                     for thread in value.get('activity', {}).get('threads', [])
                     for target in thread.get('syscall_details', {}).get('fd_links', []) if target.get('file_address'))
                 current = assembly.process(pid, paths, file_addresses=current_files)
+                activity_analyzer.populate_resources(current)
                 for group in ('files', 'network', 'ipc'):
                     value[group] = current[group]
-                value['errors'] = current['errors']
-                value['status'] = current['status']
+                value['errors'] = value.get('errors', []) + current['errors']
+                value['status'] = 'partial' if value['errors'] or value.get('status') == 'partial' else current['status']
             value['target'] = seed
             value['distance_from_target'] = distance
             value['manifest_matches'] = matches.get(pid, [])

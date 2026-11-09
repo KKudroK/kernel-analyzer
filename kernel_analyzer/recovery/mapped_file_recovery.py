@@ -5,7 +5,7 @@ from kernel_analyzer.common.provenance import source_hashes
 
 import argparse
 from contextlib import nullcontext
-from collections import Counter
+from collections import Counter, OrderedDict
 import hashlib
 import json
 import logging
@@ -23,7 +23,7 @@ from kernel_analyzer.common.file_identity import inspect_identity
 PAGE = 4096
 LIMITATIONS = [
     "Only process leaders reachable from init_task.tasks and their reachable VMAs are examined.",
-    "Exited/hidden processes, thread-only address spaces, unmapped page cache and stale buffers are outside this route.",
+    "Exited/hidden processes, unmapped page cache and stale buffers are outside this route.",
     "Four-level x86-64 paging only; only present PTEs with selected dump bytes are read. Swap is not reconstructed.",
     "Output represents mapped memory. Private COW changes and shared modifications may differ from the disk file.",
     "Different processes are kept separate. Conflicting overlaps are exported as variants, never silently overwritten.",
@@ -61,10 +61,30 @@ class PageWalker:
     """Present four-level PTE walker over verified physical bytes, with raw evidence."""
     def __init__(self, case, evidence_stream):
         self.case, self.stream, self.entries = case, evidence_stream, {}
+        self.table_pages = OrderedDict()
+        self.max_table_pages = 4096  # At most 16 MiB, separate from evidence IDs.
+
+    def entry_bytes(self, address):
+        base = address & ~(PAGE - 1)
+        displacement = address - base
+        if displacement + 8 > PAGE:
+            return self.case.read_physical(address, 8)
+        if base not in self.table_pages:
+            try:
+                data = self.case.read_physical(base, PAGE)
+                require(len(data) == PAGE, "Truncated page table")
+            except (EvidenceError, OSError):
+                # A partial capture may retain this entry without the whole table.
+                return self.case.read_physical(address, 8)
+            self.table_pages[base] = data
+            if len(self.table_pages) > self.max_table_pages:
+                self.table_pages.popitem(last=False)
+        self.table_pages.move_to_end(base)
+        return self.table_pages[base][displacement:displacement + 8]
 
     def entry(self, address):
         if address not in self.entries:
-            raw = self.case.read_physical(address, 8)
+            raw = self.entry_bytes(address)
             value = struct.unpack("<Q", raw)[0]
             identifier = len(self.entries)
             record = {"id": identifier, "physical_address": hex(address), "bytes": 8,
@@ -96,17 +116,32 @@ class PageWalker:
 
 def discover_tasks(backend, limit):
     tasks, issues, seen = [], [], set()
+    issue_start = len(getattr(backend, "issues", []))
+    backend.recovery_mm_owners = {}
     try:
-        for task in backend.iter_tasks(limit):
-            seen.add(backend.norm(task.vol.offset))
+        for leader in backend.iter_tasks(limit):
+            seen.add(backend.norm(leader.vol.offset))
+            spaces = {}
             try:
-                pid, tgid = int(task.pid), int(task.tgid)
+                pid, tgid = int(leader.pid), int(leader.tgid)
                 require(pid == tgid and pid > 0, "Non-leader or invalid PID in task list")
-                tasks.append(task)
+                for task in backend.iter_threads(leader, limit):
+                    mm = int(task.mm)
+                    owner = {"host_tid": int(task.pid), "task_address": hex(task.vol.offset)}
+                    if mm not in spaces:
+                        spaces[mm] = task
+                        tasks.append(task)
+                        backend.recovery_mm_owners[backend.norm(task.vol.offset)] = []
+                    representative = spaces[mm]
+                    backend.recovery_mm_owners[backend.norm(representative.vol.offset)].append(owner)
             except backend.errors as exc:
-                issues.append({"task_address": hex(task.vol.offset), "error": str(exc)})
+                issues.append({"task_address": hex(leader.vol.offset), "error": str(exc)})
     except backend.errors as exc:
         issues.append({"stage": "task_list", "error": str(exc)})
+    # iter_tasks records damaged links and traversal limits instead of raising,
+    # so that a reverse walk can retain other reachable tasks. Preserve those
+    # diagnostics before inventory resets backend.issues for each address space.
+    issues.extend(dict(issue) for issue in getattr(backend, "issues", [])[issue_start:])
     return tasks, issues, len(seen)
 
 
@@ -115,7 +150,8 @@ def inventory(backend, output, max_tasks, max_vmas):
     processes, files, vma_total = [], [], 0
     for index, task in enumerate(tasks):
         backend.issues = []
-        process = {"task_address": hex(task.vol.offset), "host_pid": int(task.pid),
+        process = {"task_address": hex(task.vol.offset), "host_pid": int(task.tgid), "host_tid": int(task.pid),
+                   "address_space_owners": backend.recovery_mm_owners.get(backend.norm(task.vol.offset), []),
                    "status": "partial", "evidence": {}, "maps": [], "issues": backend.issues}
         groups = {}
         try:
@@ -165,6 +201,7 @@ def inventory(backend, output, max_tasks, max_vmas):
                         if key not in groups:
                             groups[key] = {"host_pid": process["host_pid"], "task_address": process["task_address"],
                                 "mm_address": hex(mm_pointer), "comm": process["comm"],
+                                "address_space_owners": process["address_space_owners"],
                                 "inode_address": hex(key), "inode": file["inode"], "device": file["device"],
                                 "unlinked_inode": file.get("unlinked_inode"), "size": size, "paths": [],
                                 "page_table_root_physical": process["page_table_root_physical"], "mappings": []}
@@ -187,14 +224,14 @@ def inventory(backend, output, max_tasks, max_vmas):
             backend.issue("process", exc, task.vol.offset)
         relative = Path("processes") / f"task-{backend.norm(task.vol.offset):x}.json"
         save_json(output / relative, process)
-        processes.append({"host_pid": process["host_pid"], "comm": process.get("comm"),
+        processes.append({"host_pid": process["host_pid"], "host_tid": process["host_tid"], "comm": process.get("comm"),
             "status": process["status"], "map_count": process.get("map_count"),
             "maps_observed": len(process["maps"]), "report": relative.as_posix()})
         for group in groups.values():
             group["process_report"] = relative.as_posix()
             files.append(group)
         if index % 25 == 0:
-            print(f"Inventory: {index + 1}/{len(tasks)} process leaders, {vma_total} VMAs", flush=True)
+            print(f"Inventory: {index + 1}/{len(tasks)} distinct process address spaces, {vma_total} VMAs", flush=True)
     return processes, files, {"task_nodes": task_count, "vmas_observed": vma_total,
                              "task_walk_issues": issues, "task_walk_completed": not issues}
 
@@ -216,7 +253,7 @@ def export_group(group, blocks, conflicts, output, directory, remaining, *, scan
         if not runs or runs[-1][-1][0] + len(runs[-1][-1][1]) != offset:
             runs.append([])
         runs[-1].append((offset, data))
-    complete = group["size"] > 0 and not missing and not conflicts
+    complete = group["size"] > 0 and not missing and not conflicts and not group.get("issues")
     for run in runs:
         offset, length = run[0][0], sum(len(data) for _, data in run)
         name = safe_name(group["paths"]) if complete else f"offset-{offset:016x}-length-{length:x}.bin"
@@ -249,19 +286,24 @@ def export_group(group, blocks, conflicts, output, directory, remaining, *, scan
 def recover_group(group, walker, output, directory, budget, max_file_bytes, *, scan_only=False):
     group.update(pages=[], issues=[])
     blocks, conflicts = {}, {}
-    if group["size"] > max_file_bytes:
-        export_group(group, blocks, conflicts, output, directory, budget["output_remaining"], scan_only=scan_only)
-        group["status"] = "file_size_limit"
-        return
+    # Bound attempted bytes per group, not the inode's entire observed size.
+    # A large file can still have small, useful resident mapped ranges.
+    remaining = max_file_bytes
+    limited = False
     for mapping in group["mappings"]:
         start, end = int(mapping["start"], 16), int(mapping["end"], 16)
         base = mapping["file_offset_bytes"]
         for displacement in range(0, max(0, min(end - start, group["size"] - base)), PAGE):
             offset, virtual = base + displacement, start + displacement
             length = min(PAGE, group["size"] - offset)
+            if length > remaining:
+                group["issues"].append({"stage": "payload", "error": "Per-file examined-byte limit reached"})
+                limited = True
+                break
             if length > budget["read_remaining"]:
                 group["issues"].append({"stage": "payload", "error": "Global examined-byte limit reached"})
                 break
+            remaining -= length
             budget["read_remaining"] -= length
             page = {"file_offset": offset, "virtual_address": hex(virtual), "bytes": length,
                     "vma_address": mapping["vma_address"], "status": "unavailable"}
@@ -280,6 +322,10 @@ def recover_group(group, walker, output, directory, budget, max_file_bytes, *, s
             except (EvidenceError, OSError) as exc:
                 page["error"] = str(exc)
             group["pages"].append(page)
+        if limited:
+            break
+    group["per_file_read_limit_reached"] = limited
+    group["examined_bytes"] = max_file_bytes - remaining
     export_group(group, blocks, conflicts, output, directory, budget["output_remaining"], scan_only=scan_only)
     budget["output_remaining"] -= group["output_bytes"]
 
@@ -306,7 +352,8 @@ def recover_all(backend, output, *, max_tasks=200000, max_vmas=1000000,
             relative = directory / "report.json"
             save_json(output / relative, group)
             summary = {key: group[key] for key in ("host_pid", "comm", "inode_address", "inode", "device", "paths",
-                "unlinked_inode", "size", "status", "recovered_bytes", "output_bytes", "complete_file")}
+                "unlinked_inode", "size", "status", "recovered_bytes", "output_bytes", "complete_file",
+                "examined_bytes", "per_file_read_limit_reached")}
             summary["report"] = relative.as_posix()
             summary["file_identity"] = group.get("file_identity")
             summaries.append(summary)
@@ -325,6 +372,7 @@ def recover_all(backend, output, *, max_tasks=200000, max_vmas=1000000,
         "mode": "scan_only" if scan_only else "export", "content_saved": not scan_only,
         "target_path_input": None, "original_file_input": None, "traversal": traversal,
         "limits": {"max_tasks": max_tasks, "max_vmas": max_vmas, "max_file_bytes": max_file_bytes,
+                   "max_file_bytes_semantics": "attempted_mapped_bytes_per_file_instance",
                    "max_read_bytes": max_read_bytes, "max_output_bytes": max_output_bytes},
         "processes": processes, "process_count": len(processes), "file_instances": len(groups),
         "counts": dict(counts), "examined_bytes": max_read_bytes - budget["read_remaining"],

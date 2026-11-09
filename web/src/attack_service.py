@@ -16,7 +16,7 @@ def decoder_sources():
     try:
         from memfd_code import capstone, ELFFile, SymbolTableSection, HAS_CAPSTONE_ELFTOOLS
         if not HAS_CAPSTONE_ELFTOOLS:
-            return {'decoder': 'stdlib_fallback', 'version': '1.0'}
+            return {'decoder': 'unavailable', 'metadata_parser': 'stdlib', 'version': '1.0'}
         import elftools
         import inspect
         paths = {'capstone': Path(capstone.__file__),
@@ -26,7 +26,7 @@ def decoder_sources():
         return {'capstone_version': capstone.__version__, 'elftools_version': elftools.__version__,
                 'files': {name: sha256(path) for name, path in paths.items()}}
     except (ImportError, OSError):
-        return {'decoder': 'stdlib_fallback', 'version': '1.0'}
+        return {'decoder': 'unavailable', 'metadata_parser': 'stdlib', 'version': '1.0'}
 
 
 class AttackService:
@@ -76,6 +76,9 @@ class AttackService:
         view.update(status=saved['status'], stage=saved.get('stage', '분석 준비'),
                     completed=sum(r.get('status') == 'finished' for r in results.values()),
                     total=len(record['pids']), error=saved.get('error'),
+                    analysis_status=saved.get('analysis_status', 'unavailable'),
+                    process_errors=saved.get('process_errors', []),
+                    retry_available=saved.get('status') != 'running' and saved.get('analysis_status') != 'complete',
                     context_status=saved.get('context', {}).get('status', 'not_run'))
         return view
 
@@ -84,7 +87,8 @@ class AttackService:
         current = self.saved(key)
         results = self.checks(record, identity)
         if current['status'] == 'running' or (current['status'] == 'finished' and
-                all(r.get('status') == 'finished' for r in results.values())):
+                current.get('analysis_status') == 'complete' and
+                all(r.get('status') == 'finished' and r.get('analysis_status') == 'complete' for r in results.values())):
             return {'status': current['status']}
         if not self.active.acquire(blocking=False):
             return {'status': 'waiting'}
@@ -109,42 +113,52 @@ class AttackService:
                        '--dump', str(image),
                        '--symbols', str(self.forensics.symbols), '--pids', *map(str, record['pids'])]
             cwd = getattr(self.forensics, 'analyzer_root', getattr(self.forensics, 'tools', None))
-            process = subprocess.run(command, cwd=cwd, capture_output=True, timeout=180)
-            (directory / 'context.stdout.json').write_bytes(process.stdout)
-            (directory / 'context.stderr.log').write_bytes(process.stderr)
-            if process.returncode not in (0, 2):
-                raise ValueError('프로세스 메모리 접근 연결을 읽지 못했습니다.')
-            context = json.loads(process.stdout)
+            try:
+                process = subprocess.run(command, cwd=cwd, capture_output=True, timeout=180)
+                (directory / 'context.stdout.json').write_bytes(process.stdout)
+                (directory / 'context.stderr.log').write_bytes(process.stderr)
+                if process.returncode not in (0, 2):
+                    raise ValueError('프로세스 메모리 접근 연결을 읽지 못했습니다.')
+                context = json.loads(process.stdout)
+            except (ValueError, subprocess.TimeoutExpired) as error:
+                context = {'status':'partial','analysis_complete':False,'processes':[],
+                    'memory_access':[],'ptrace_links':[],'errors':[{'stage':'context','error':str(error)}]}
             if sha256(image) != identity['expected_sha256']:
                 raise ValueError('참조 분석 중 입력이 바뀌었습니다.')
             context['post_analysis_hash_verified'] = True
             self.update(state, context=context)
+            process_errors = []
             for index, pid in enumerate(record['pids']):
                 self.update(state, stage=f'프로세스 {index+1}/{len(record["pids"])} · PID {pid} 흔적 분석')
                 deadline = time.monotonic() + 720
-                while True:
-                    try:
-                        result = self.forensics.start(record, pid)
-                        break
-                    except ValueError:
-                        if not self.forensics.lock.locked():
-                            raise
+                try:
+                    while True:
+                        try:
+                            result = self.forensics.start(record, pid)
+                            break
+                        except ValueError:
+                            if not self.forensics.lock.locked():
+                                raise
+                            if time.monotonic() > deadline:
+                                raise ValueError('기존 검사 작업을 기다리는 시간이 초과되었습니다.')
+                            time.sleep(.25)
+                    while result['status'] == 'running':
                         if time.monotonic() > deadline:
-                            raise ValueError('기존 검사 작업을 기다리는 시간이 초과되었습니다.')
+                            raise ValueError(f'PID {pid} 검사 대기 시간이 초과되었습니다.')
                         time.sleep(.25)
-                while result['status'] == 'running':
-                    if time.monotonic() > deadline:
-                        raise ValueError(f'PID {pid} 검사 대기 시간이 초과되었습니다.')
-                    time.sleep(.25)
-                    result = self.forensics.status(record, pid)
+                        result = self.forensics.status(record, pid)
+                except Exception as error:
+                    process_errors.append({'pid': pid, 'error': str(error), 'error_type': type(error).__name__})
+                    self.update(state, process_errors=list(process_errors))
             final_key, _, _ = self.identity(record)
             if final_key != key or sha256(image) != identity['expected_sha256']:
                 raise ValueError('분석 중 입력 또는 분석 소스가 바뀌었습니다.')
-            failed = [pid for pid, result in self.checks(record, identity).items()
-                      if result.get('status') != 'finished']
-            if failed:
-                raise ValueError('일부 프로세스의 분석을 완료하지 못했습니다: '+', '.join(map(str, failed)))
-            self.update(state, status='finished', stage='공격 흔적 분석 완료', finished_unix=time.time())
+            incomplete = [pid for pid, result in self.checks(record, identity).items()
+                          if result.get('status') != 'finished' or result.get('analysis_status') != 'complete']
+            partial = process_errors or incomplete or not context.get('analysis_complete')
+            self.update(state, status='finished', analysis_status='partial' if partial else 'complete',
+                        process_errors=process_errors, incomplete_pids=incomplete,
+                        stage='공격 흔적 분석 완료', finished_unix=time.time())
         except Exception as error:
             self.update(state, status='failed', stage='분석 중단', error=str(error))
         finally:

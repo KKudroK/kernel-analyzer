@@ -1,1 +1,1 @@
-"""Verified offline checks bundled with the local web preview."""
+"""Legacy CLI names forwarding to kernel_analyzer.forensics; no separate analysis rules."""

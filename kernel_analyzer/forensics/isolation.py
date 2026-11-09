@@ -1,6 +1,7 @@
 """Compare process namespaces, mount references, credentials, and seccomp state against host PID 1."""
 from __future__ import annotations
 from kernel_analyzer.common.provenance import resolve_case_paths
+from kernel_analyzer.common.output import write_text_new
 import argparse
 import json
 import sys
@@ -59,6 +60,8 @@ class ContainerEscapeVerifier:
         self.issues = Issues()
         self.host_pid1 = find_task(self.r, self.base, 1, self.issues)
         self.host_ns = self._read_task_namespaces(self.host_pid1, 'host_pid1') if self.host_pid1 else {}
+        if not self.host_pid1:
+            self.issues.issue('host_reference', 'Host PID 1 was not observed; namespace comparisons are unknown')
 
     def _task_pid_ns_inum(self, task_addr):
         pid_ptr = self.r.value(task_addr, 'task_struct', 'thread_pid')
@@ -269,21 +272,36 @@ class ContainerEscapeVerifier:
             self.issues.issue('fs_struct', error, task_address=hex(task_addr))
 
         cross_ns_fds = []
+        thread_contexts = []
         seen_files_structs = set()
         for thread_addr, tid in task_threads(self.r, self.rel, task_addr, pid, self.issues):
+            thread_ns = target_ns if thread_addr == task_addr else self._read_task_namespaces(thread_addr, f'thread_{tid}')
+            thread_mnt = thread_ns.get('mnt_ns_inum')
+            context = {'tid': tid, 'task_address': hex(thread_addr), 'namespaces': thread_ns,
+                'credentials': credentials if thread_addr == task_addr else self._read_credentials_and_seccomp(thread_addr, thread_ns),
+                'filesystem_boundaries': {}}
+            try:
+                thread_fs = self.r.value(thread_addr, 'task_struct', 'fs')
+                if thread_fs:
+                    for name in ('root', 'pwd'):
+                        context['filesystem_boundaries'][name] = self._inspect_path_ref(
+                            thread_fs + self.rel.off('fs_struct', name), thread_mnt, host_mnt_inum, f'thread_{tid}_{name}')
+            except AnalysisError as error:
+                self.issues.issue('thread_fs', error, tid=tid)
+            thread_contexts.append(context)
             try:
                 files_ptr = self.r.value(thread_addr, 'task_struct', 'files')
             except AnalysisError as error:
                 self.issues.issue('thread_files', error, task_address=hex(thread_addr), tid=tid)
                 continue
-            if not files_ptr or files_ptr in seen_files_structs:
+            if not files_ptr or (files_ptr, thread_mnt) in seen_files_structs:
                 continue
-            seen_files_structs.add(files_ptr)
+            seen_files_structs.add((files_ptr, thread_mnt))
             for fd, file_ptr in fds(self.r, self.rel, thread_addr, self.issues):
                 f_path_addr = file_ptr + self.rel.off('file', 'f_path')
-                ref = self._inspect_path_ref(f_path_addr, target_ns['mnt_ns_inum'], host_mnt_inum, 'fd_path')
+                ref = self._inspect_path_ref(f_path_addr, thread_mnt, host_mnt_inum, 'fd_path')
                 if ref.get('Is_Cross_Namespace_Mount') or (
-                        namespace_comparisons['mnt_namespace']['matches_host'] is False and ref.get('same_as_host_pid1_mount_ns') is True):
+                        self._same_known(thread_mnt, host_mnt_inum) is False and ref.get('same_as_host_pid1_mount_ns') is True):
                     cross_ns_fds.append({
                         'fd': fd,
                         'tid': tid,
@@ -314,9 +332,11 @@ class ContainerEscapeVerifier:
 
         cross_mount_observed = any(fs_info.get(k, {}).get('Is_Cross_Namespace_Mount') for k in ('root', 'pwd')) or bool(cross_ns_fds)
         host_ns_match = any(namespace_comparisons[k]['matches_host'] is True for k in ('mnt_namespace', 'pid_namespace'))
+        missing_comparisons = [name for name, row in namespace_comparisons.items() if row['matches_host'] is None]
+        comparison_complete = not missing_comparisons and self.issues.error_count == 0
         status = 'CROSS_NAMESPACE_REFERENCE_OBSERVED' if cross_mount_observed else (
             'SHARES_HOST_PID1_NAMESPACE' if host_ns_match else (
-            'INCOMPLETE_COMPARISON' if self.issues.error_count else 'ISOLATED_FROM_HOST_PID1_IN_CHECKED_NAMESPACES'))
+            'INCOMPLETE_COMPARISON' if not comparison_complete else 'ISOLATED_FROM_HOST_PID1_IN_CHECKED_NAMESPACES'))
         mnt_match = namespace_comparisons['mnt_namespace']['matches_host']
         return {
             'pid': pid,
@@ -324,11 +344,14 @@ class ContainerEscapeVerifier:
             'task_address': hex(task_addr),
             'host_pid1_task_address': hex(self.host_pid1) if self.host_pid1 else None,
             'status': status,
-            'analysis_complete': self.issues.error_count == 0,
+            'analysis_complete': comparison_complete,
+            'missing_namespace_comparisons': missing_comparisons,
             'mount_namespace_differs_from_host': None if mnt_match is None else (not mnt_match),
             'observations': observations,
             'namespace_comparisons': namespace_comparisons,
             'credentials': credentials,
+            'thread_contexts': thread_contexts,
+            'summary_scope': 'leader namespace comparison; per-thread contexts reported separately',
             'filesystem_boundaries': fs_info,
             'filesystem_roots': fs_info,
             'host_file_descriptors': cross_ns_fds,
@@ -363,7 +386,7 @@ def main(argv=None):
         result['source'] = source_metadata(case['dump'], case['isf'], reader, __file__)
         out = json.dumps(result, indent=2, ensure_ascii=False)
         if args.output:
-            args.output.write_text(out + '\n', encoding='utf-8')
+            write_text_new(args.output, out + '\n')
         else:
             print(out)
         return 0 if result['analysis_complete'] else 2

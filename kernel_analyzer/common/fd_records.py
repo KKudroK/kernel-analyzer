@@ -1,7 +1,8 @@
-"""Recover a host process leader's file descriptors from a KernelDump case.
+"""Recover a process's observed thread FD tables from a KernelDump case.
 
 Route: task_struct.files -> files_struct.fdt -> fdtable.fd[fd] -> struct file.
-The selected task's FD references are examined, not every kernel object it owns.
+The command covers observed thread FD tables. Objects held outside FD tables
+are handled by separate relationship/pending-resource analysis.
 """
 
 from __future__ import annotations
@@ -202,23 +203,28 @@ def read_word(backend, address):
     return value, evidence
 
 
-def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576):
+def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576, *, task=None):
     """Audit both the installed pointers and allocation bitmap, with bounded reads.
 
     open_fds includes reserved slots whose file has not been installed yet. It is
     therefore not an authoritative count of readable struct file objects.
     """
     report = {"schema": 1, "tool": "process_fds", "requested_host_pid": host_pid,
-              "pid_scope": "initial_PID_namespace_process_leader_TGID", "status": "partial",
+              "pid_scope": "selected_thread_of_initial_PID_namespace_process_leader" if task is not None
+                           else "initial_PID_namespace_process_leader_TGID", "status": "partial",
               "process": None, "table": {}, "fds": [], "same_file_object_groups": [],
               "issues": backend.issues,
-              "scope": "FD table of the selected process leader; objects referenced outside this table excluded",
+              "scope": "FD table of the selected task; objects referenced outside this table excluded",
               "limitations": ["Live collection is non-atomic; bitmap/pointer conflicts are not proof of tampering.",
                   "FD references do not establish historical reads, writes, network traffic or object creation.",
                   "Same inode or same name does not establish the same open file object.",
-                  "Socket endpoints, object-specific private payloads, Pod attribution and thread-specific tables are not decoded."]}
+                  "Socket endpoints, object-specific private payloads and Pod attribution are not decoded."]}
     try:
-        task = backend.find_process(host_pid, max_tasks)
+        if task is None:
+            task = backend.find_process(host_pid, max_tasks)
+        else:
+            require(int(task.tgid) == host_pid and int(task.pid) > 0,
+                    "Selected thread does not belong to requested process")
     except backend.errors as exc:
         backend.issue("find_process", exc)
         report["status"] = "process_search_incomplete"
@@ -226,7 +232,8 @@ def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576):
     if task is None:
         report["status"] = "process_search_incomplete" if backend.issues else "not_found_in_task_list"
         return report
-    process = {"host_pid": host_pid, "task_address": hex(task.vol.offset), "comm": None, "evidence": {}, "errors": []}
+    process = {"host_pid": host_pid, "tid": int(task.pid), "task_address": hex(task.vol.offset),
+               "comm": None, "evidence": {}, "errors": []}
     report["process"] = process
     try:
         process["evidence"]["comm"] = backend.evidence(task.comm)
@@ -353,7 +360,90 @@ def list_process_fds(backend, host_pid, max_tasks=200000, max_fds=1048576):
     return report
 
 
+def list_process_thread_fds(backend, host_pid, max_tasks=200000, max_fds=1048576, max_threads=4096):
+    """Keep distinct thread tables/path contexts; decode shared contexts once.
+
+    The slot budget applies to the whole request. A table's representative
+    thread supplies its path context, and all observed member TIDs are recorded.
+    """
+    first = list_process_fds(backend, host_pid, max_tasks, max_fds)
+    if not first['process']:
+        return first
+    process = first['process']
+    output = {**first, 'schema': 2, 'pid_scope': 'all_observed_thread_fd_tables',
+              'scope': 'Observed thread FD tables; shared files/fs contexts decoded once',
+              'threads': [], 'thread_tables': [], 'fds': [], 'same_file_object_groups': [],
+              'analysis_limits': {'max_threads': max_threads, 'max_fd_slots_total': max_fds}}
+    cached, remaining = {}, max_fds
+    try:
+        leader = backend.obj('task_struct', int(process['task_address'], 16))
+        for thread in backend.iter_threads(leader, max_threads):
+            tid, address = int(thread.pid), int(thread.vol.offset)
+            member = {'tid': tid, 'task_address': hex(address)}
+            output['threads'].append(member)
+            try:
+                files = int(thread.files)
+                fs = int(thread.fs)
+                member.update(files_address=hex(files), fs_address=hex(fs))
+                key = (files, fs)
+            except backend.errors as exc:
+                backend.issue('thread_fd_context', exc, address)
+                key = ('unreadable_context', address)
+            if key in cached:
+                cached[key]['tids'].append(tid)
+                continue
+            if remaining <= 0:
+                backend.issue('thread_fd_budget', 'Total FD slot limit; additional table not examined', address)
+                continue
+            report = first if address == int(process['task_address'], 16) else list_process_fds(
+                backend, host_pid, max_tasks, remaining, task=thread)
+            remaining -= report['table'].get('scanned_slots', 0)
+            entry = {'tids': [tid], 'path_context_tid': tid, 'report': report}
+            cached[key] = entry
+            output['thread_tables'].append(entry)
+    except backend.errors as exc:
+        backend.issue('thread_fd_walk', exc, int(process['task_address'], 16))
+    groups = defaultdict(list)
+    for entry in output['thread_tables']:
+        tids = sorted(set(entry['tids']))
+        entry['tids'] = tids
+        for row in entry['report']['fds']:
+            expanded = {**row, 'tids': tids,
+                        'files_address': (entry['report']['process'] or {}).get('files_address'),
+                        'path_context_tid': entry['path_context_tid']}
+            output['fds'].append(expanded)
+            if row.get('file_address'):
+                groups[row['file_address']].append({key: expanded[key] for key in ('fd', 'tids', 'files_address')})
+    output['same_file_object_groups'] = [
+        {'file_address': address, 'fds': sorted({r['fd'] for r in references}),
+         'references': references, 'basis': 'identical observed file pointer in this capture'}
+        for address, references in groups.items() if len(references) > 1]
+    tables = [entry['report']['table'] for entry in output['thread_tables']]
+    output['table'] = {'scope': 'aggregate_decoded_fd_path_contexts',
+                      'capacity': sum(t['capacity'] for t in tables) if tables and
+                                  all(t.get('capacity') is not None for t in tables) else None,
+                      **{name: sum(t.get(name, 0) for t in tables) for name in
+                         ('scanned_slots', 'pointer_slots_read', 'marked_open_observed',
+                          'file_pointers_observed', 'decoded_without_errors')},
+                      'bitmap_count_complete': bool(tables) and all(t.get('bitmap_count_complete') for t in tables)}
+    output['fd_tables_observed'] = len({t['files_address'] for t in output['threads'] if 'files_address' in t})
+    output['fd_path_contexts_decoded'] = len(output['thread_tables'])
+    output['status'] = ('ok' if output['thread_tables'] and not backend.issues and
+                        all(e['report']['status'] in ('ok', 'no_files_struct') for e in output['thread_tables']) else 'partial')
+    output['issues'] = backend.issues
+    return output
+
+
 def render_table(report):
+    if 'thread_tables' in report:
+        lines = [f"Process [Host PID {report['requested_host_pid']}]: {report['status']}; "
+                 f"{len(report['threads'])} observed threads, {len(report['thread_tables'])} FD/path contexts."]
+        for entry in report['thread_tables']:
+            lines.append('TIDs ' + ', '.join(map(str, entry['tids'])) +
+                         f" | path context TID {entry['path_context_tid']}\n" + render_table(entry['report']))
+        if report['status'] != 'ok':
+            lines.append('Incomplete thread/table coverage: ' + json.dumps(report['issues'], ensure_ascii=False))
+        return '\n\n'.join(lines) + '\n'
     def safe(value):
         return "?" if value is None else json.dumps(str(value), ensure_ascii=False)[1:-1]
 
@@ -428,7 +518,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="New file outside the evidence and symbols; no overwrite")
     parser.add_argument("--cache-dir", type=Path, default=cache_directory())
     parser.add_argument("--max-tasks", type=positive, default=200000)
-    parser.add_argument("--max-fds", type=positive, default=1048576, help="Maximum table slots to examine")
+    parser.add_argument("--max-fds", type=positive, default=1048576, help="Maximum slots across distinct thread FD/path contexts")
+    parser.add_argument("--max-threads", type=positive, default=4096)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, stream=sys.stderr)
@@ -444,7 +535,7 @@ def main(argv=None):
             require(not args.output.exists(), "Output already exists")
         case = DumpCase(case_dir)
         backend = FdBackend(case, symbols_dir, args.cache_dir.resolve())
-        report = list_process_fds(backend, args.pid, args.max_tasks, args.max_fds)
+        report = list_process_thread_fds(backend, args.pid, args.max_tasks, args.max_fds, args.max_threads)
         report["input"], report["decoder"] = case.provenance(), backend.provenance()
         if case.manifest["status"] != "complete_for_policy":
             backend.issue("collection", f"Capture status: {case.manifest['status']}")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from kernel_analyzer.common.linux import read_isf
 
 from kernel_analyzer.relations import kernel_io as kio
 from kernel_analyzer.relations.kernel_io import AnalysisError, Cache, ContentBudget, Layout, Reader, RelationLayout, SparseLime, bootstrap, file_identity
@@ -33,21 +34,31 @@ class Issues:
         if len(self.errors)<128:self.errors.append({'stage':stage,'error':str(error),**context})
 
 def tasks(reader,base_layout,issues):
-    head=reader.base.head;offset=base_layout.off('task_struct','tasks');node=reader.uint(head)
+    head=reader.base.head;offset=base_layout.off('task_struct','tasks')
     seen=set()
-    while node!=head:
-        if not node or node in seen or len(seen)>=16384:
-            issues.issue('task_list','Task list cycle, null link, or traversal limit',node=hex(node));return
-        seen.add(node);task=node-offset
+    # Match relationship analysis: one broken forward branch must not hide
+    # independently validated tasks reachable from the list's other end.
+    for direction in (0,8):
         try:
-            nxt,prev=reader.uint(node),reader.uint(node+8)
-            if reader.uint(prev)!=node or reader.uint(nxt+8)!=node:raise AnalysisError('Task list backlink mismatch')
-            pid=reader.base.i32(task+base_layout.off('task_struct','pid'))
-            if not 0<pid<1<<30:raise AnalysisError('Invalid task PID')
-            yield task,pid
-            node=nxt
+            node=reader.uint(head+direction)
         except AnalysisError as error:
-            issues.issue('task_list',error,node=hex(node));return
+            issues.issue('task_list',error,node=hex(head),direction=direction);continue
+        local=set()
+        while node!=head:
+            if not node or node in local or len(seen)>=1_000_000:
+                issues.issue('task_list','Task list cycle, null link, or traversal limit',node=hex(node),direction=direction);break
+            local.add(node);task=node-offset
+            try:
+                nxt,prev=reader.uint(node),reader.uint(node+8)
+                if reader.uint(prev)!=node or reader.uint(nxt+8)!=node:raise AnalysisError('Task list backlink mismatch')
+                pid=reader.base.i32(task+base_layout.off('task_struct','pid'))
+                if not 0<pid<1<<30:raise AnalysisError('Invalid task PID')
+                if node not in seen:
+                    seen.add(node);yield task,pid
+                node=nxt if direction==0 else prev
+            except AnalysisError as error:
+                issues.issue('task_list',error,node=hex(node),direction=direction);break
+        if node==head:return
 
 def find_task(reader,base_layout,pid,issues):
     for address,found in tasks(reader,base_layout,issues):
@@ -58,20 +69,25 @@ def task_threads(reader,layout,leader,pid,issues,limit=4096):
     """Yield (thread_task_address, tid) for a process leader and its thread group."""
     yield leader,pid
     if not layout.has('task_struct','signal') or not layout.has('task_struct','thread_node') or not layout.has('signal_struct','thread_head'):
+        issues.issue('thread_list', 'Thread layout unavailable; only leader observed', task_address=hex(leader))
         return
     try:
         signal=reader.value(leader,'task_struct','signal')
-        if not signal:return
+        if not signal:
+            issues.issue('thread_list', 'Null signal; thread group unavailable', task_address=hex(leader));return
         head=signal+layout.off('signal_struct','thread_head')
         offset=layout.off('task_struct','thread_node')
-        node=reader.uint(head);seen={leader}
-        while node and node!=head:
-            if len(seen)>=limit:
+        node=reader.uint(head);seen={leader};visited=set()
+        while node!=head:
+            if not node or node in visited:
+                raise AnalysisError('Thread list null link or cycle excluding its head')
+            visited.add(node)
+            thread=node-offset
+            if thread not in seen and len(seen)>=limit:
                 issues.issue('thread_list','Thread list traversal limit reached',task_address=hex(leader));return
             nxt,prev=reader.uint(node),reader.uint(node+8)
             if reader.uint(prev)!=node or reader.uint(nxt+8)!=node:
                 raise AnalysisError('Thread list backlink mismatch')
-            thread=node-offset
             if thread not in seen:
                 seen.add(thread)
                 tid=reader.value(thread,'task_struct','pid')
@@ -82,6 +98,18 @@ def task_threads(reader,layout,leader,pid,issues,limit=4096):
             node=nxt
     except AnalysisError as error:
         issues.issue('thread_list',error,task_address=hex(leader))
+
+def address_space_groups(reader, layout, leader, pid, issues, limit=4096):
+    """Group verified threads by their observed mm; never substitute the leader's mm."""
+    groups = {}
+    for task, tid in task_threads(reader, layout, leader, pid, issues, limit=limit):
+        try:
+            mm = reader.value(task, 'task_struct', 'mm')
+        except AnalysisError as error:
+            issues.issue('thread_mm', error, task_address=hex(task), tid=tid)
+            continue
+        groups.setdefault(mm, []).append((task, tid))
+    return groups
 
 def fds(reader,layout,task,issues):
     try:
@@ -169,8 +197,12 @@ def cache_page(reader,layout,mapping,inode,index):
 def open_capture(dump_path,isf_path,fields,symbols=SYMBOLS):
     dump_path=Path(dump_path);isf_path=Path(isf_path)
     cache=Cache(None);base_layout,_=Layout.load(isf_path,cache)
-    raw=json.loads(isf_path.read_text(encoding='utf-8'))
+    raw=read_isf(isf_path)
     layout=RelationLayout.compile(raw,merge_fields(PATH_FIELDS,FD_FIELDS,CONTENT_FIELDS,fields),symbols)
+    if isinstance(getattr(layout,'sizes',None),dict) and layout.sizes.get('pt_regs'):
+        from kernel_analyzer.relations.process_activity import stack_geometry
+        size,offset,basis=stack_geometry(raw,layout)
+        layout.data['stack_geometry']={'stack_size':size,'register_offset':offset,'basis':basis}
     memory=SparseLime(dump_path)
     try:
         kernel,_=bootstrap(memory,base_layout,cache,{'dump':file_identity(dump_path),'isf':file_identity(isf_path)})
@@ -183,5 +215,5 @@ def source_metadata(dump_path,isf_path,reader,script):
             'analyzer_sha256':hashlib.sha256(Path(script).read_bytes()).hexdigest(),'kernel_slide':hex(reader.base.slide),
             'dependency_sha256':{str(path.relative_to(Path(__file__).parent.parent)):hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in [Path(__file__),*[Path(__file__).parent.parent/'relations'/name
-                                                               for name in ['kernel_io.py','memory_context.py','process_files.py']]]},
+                                                               for name in ['kernel_io.py','memory_context.py','process_files.py','process_activity.py']]]},
             'scope':'Captured current state; no live reads, external baseline replacement, or attack attribution.'}
