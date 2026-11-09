@@ -5,7 +5,7 @@ from kernel_analyzer.common.provenance import source_hashes
 
 import argparse
 from contextlib import nullcontext
-from collections import Counter
+from collections import Counter, OrderedDict
 import hashlib
 import json
 import logging
@@ -61,10 +61,30 @@ class PageWalker:
     """Present four-level PTE walker over verified physical bytes, with raw evidence."""
     def __init__(self, case, evidence_stream):
         self.case, self.stream, self.entries = case, evidence_stream, {}
+        self.table_pages = OrderedDict()
+        self.max_table_pages = 4096  # At most 16 MiB, separate from evidence IDs.
+
+    def entry_bytes(self, address):
+        base = address & ~(PAGE - 1)
+        displacement = address - base
+        if displacement + 8 > PAGE:
+            return self.case.read_physical(address, 8)
+        if base not in self.table_pages:
+            try:
+                data = self.case.read_physical(base, PAGE)
+                require(len(data) == PAGE, "Truncated page table")
+            except (EvidenceError, OSError):
+                # A partial capture may retain this entry without the whole table.
+                return self.case.read_physical(address, 8)
+            self.table_pages[base] = data
+            if len(self.table_pages) > self.max_table_pages:
+                self.table_pages.popitem(last=False)
+        self.table_pages.move_to_end(base)
+        return self.table_pages[base][displacement:displacement + 8]
 
     def entry(self, address):
         if address not in self.entries:
-            raw = self.case.read_physical(address, 8)
+            raw = self.entry_bytes(address)
             value = struct.unpack("<Q", raw)[0]
             identifier = len(self.entries)
             record = {"id": identifier, "physical_address": hex(address), "bytes": 8,
