@@ -13,8 +13,10 @@ CONTENT_FIELDS = {
     'udp_sock': 'reader_queue', 'sk_buff_head': 'next prev qlen',
     'sk_buff': 'next prev rbnode len data_len data head tail end cb transport_header headers.transport_header',
     'skb_shared_info': 'nr_frags frags frag_list',
-    'skb_frag_t': 'netmem bv_page offset len bv_offset bv_len', 'page': '',
-    'tcp_sock': 'copied_seq rcv_nxt snd_una snd_nxt write_seq out_of_order_queue.rb_node',
+    'skb_frag_t': 'netmem bv_page offset len bv_offset bv_len page.p page page_offset size',
+    'skb_frag_struct': 'netmem bv_page offset len bv_offset bv_len page.p page page_offset size',
+    'bio_vec': 'bv_page bv_offset bv_len', 'page': '',
+    'tcp_sock': 'copied_seq rcv_nxt snd_una snd_nxt write_seq out_of_order_queue.rb_node out_of_order_queue.next out_of_order_queue',
     'tcp_skb_cb': 'seq end_seq tcp_flags', 'unix_skb_parms': 'consumed',
     'rb_node': 'rb_left rb_right __rb_parent_color',
 }
@@ -93,16 +95,19 @@ class SocketContents:
         if not nonlinear:
             return
         info = head + end
-        count, frag_size = a.value(info, 'skb_shared_info', 'nr_frags'), l.sizes.get('skb_frag_t', 0)
+        from kernel_analyzer.network.compatibility import fragment_fields
+        fragment_type = l.field('skb_shared_info','frags').get('element_type') or 'skb_frag_t'
+        count, frag_size = a.value(info, 'skb_shared_info', 'nr_frags'), l.sizes.get(fragment_type, 0)
         if not frag_size or count > l.field('skb_shared_info', 'frags')['size'] // frag_size:
             raise AnalysisError('Invalid skb fragment count')
         position = linear
         for i in range(count):
             frag = info + l.off('skb_shared_info', 'frags') + i * frag_size
-            field = 'netmem' if l.has('skb_frag_t', 'netmem') else 'bv_page'
-            page = a.value(frag, 'skb_frag_t', field)
-            offset = a.value(frag, 'skb_frag_t', 'offset' if l.has('skb_frag_t', 'offset') else 'bv_offset')
-            size = a.value(frag, 'skb_frag_t', 'len' if l.has('skb_frag_t', 'len') else 'bv_len')
+            try:field, offset_field, length_field = fragment_fields(lambda f:l.has(fragment_type,f))
+            except ValueError as exc:raise AnalysisError(str(exc)) from exc
+            page = a.value(frag, fragment_type, field)
+            offset = a.value(frag, fragment_type, offset_field)
+            size = a.value(frag, fragment_type, length_field)
             if position + size > length or offset + size > 16 * 1024 * 1024:
                 raise AnalysisError('Fragment exceeds skb data bounds')
             if field == 'netmem' and page & 1:
@@ -173,7 +178,7 @@ class SocketContents:
         tcp = socket.get('protocol') == 'tcp' and socket.get('socket_protocol') != 'mptcp'
         udp = socket.get('protocol') == 'udp'
         unix = socket.get('family') == 1 and socket.get('socket_type') in (1, 2, 5)
-        if not (tcp or udp or unix):
+        if not (tcp or udp or unix or socket.get('family') in (16, 17)):
             return {**out, **capture.result(), 'status': 'unsupported_socket_layout'}
         try:
             queues = [('receive_unread', sk + self.l.off('sock', 'sk_receive_queue'), False)]
@@ -182,10 +187,15 @@ class SocketContents:
             if tcp:
                 out['sequences'] = {f: self.a.value(sk, 'tcp_sock', f)
                     for f in ('copied_seq', 'rcv_nxt', 'snd_una', 'snd_nxt', 'write_seq')}
-                queues += [('send_queue', sk + self.l.off('sock', 'sk_write_queue'), False),
-                    ('retransmit_queue', self.a.value(sk, 'sock', 'tcp_rtx_queue.rb_node'), True),
-                    ('receive_out_of_order', self.a.value(sk, 'tcp_sock', 'out_of_order_queue.rb_node'), True)]
-            if udp:
+                queues.append(('send_queue', sk + self.l.off('sock', 'sk_write_queue'), False))
+                if self.l.has('sock','tcp_rtx_queue.rb_node'):
+                    queues.append(('retransmit_queue', self.a.value(sk,'sock','tcp_rtx_queue.rb_node'),True))
+                if self.l.has('tcp_sock','out_of_order_queue.rb_node'):
+                    queues.append(('receive_out_of_order',self.a.value(sk,'tcp_sock','out_of_order_queue.rb_node'),True))
+                elif self.l.has('tcp_sock','out_of_order_queue.next'):
+                    queues.append(('receive_out_of_order',sk+self.l.off('tcp_sock','out_of_order_queue'),False))
+                else:raise AnalysisError('TCP out-of-order queue layout unavailable')
+            if udp and self.l.has('udp_sock','reader_queue'):
                 queues.append(('udp_reader_queue', sk + self.l.off('udp_sock', 'reader_queue'), False))
             for role, root, tree in queues:
                 q = {'role': role, 'address': hex(root), 'complete': False, 'packet_count': 0, 'errors': []}
@@ -252,7 +262,7 @@ class ConntrackIndex:
 
     def module_symbols(self, wanted):
         r, l = self.r, self.l
-        found = {name: r.symbol(name) for name in wanted if name in l.symbols}
+        found = {name: r.symbol(name) for name in wanted if l.symbols.get(name)}
         if len(found) == len(wanted):
             return found
         head = r.symbol('modules')
@@ -467,6 +477,18 @@ class SocketRelations:
                     result['name_bytes_hex'] = raw.hex()
                     result['name'] = ('@' + raw[1:].decode('utf-8', 'backslashreplace') if raw.startswith(b'\0')
                                       else raw.rstrip(b'\0').decode('utf-8', 'backslashreplace'))
+            elif family in (16, 17):
+                from kernel_analyzer.network.kernel_protocols import socket_metadata, NETLINK_PROTOCOLS
+                label = 'netlink' if family == 16 else 'packet'
+                proto = r.value(sk, 'sock', 'sk_protocol')
+                result.update(protocol=label, socket_protocol_number=proto,
+                              family_name='AF_NETLINK' if family == 16 else 'AF_PACKET')
+                result[label] = socket_metadata(family,
+                    lambda kind, field: r.value(sk, kind, field), r.read,
+                    lambda kind, field: sk + l.off(kind, field), enums=l.data.get('enums',{}))
+                result['errors'].extend(result[label]['errors'])
+                if family == 16:
+                    result[label]['subsystem'] = NETLINK_PROTOCOLS.get(proto, str(proto))
             else:
                 result['protocol'] = f'address_family_{family}'
                 result['peer_status'] = 'unsupported_family'
@@ -531,6 +553,10 @@ class SocketRelations:
                 result['resolution'] = 'peer_object_read' if self.socket_files.get(peer) else 'peer_without_indexed_fd_owner'
             else:
                 result['resolution'] = 'no_current_peer_pointer'
+            return result
+        if socket.get('protocol') in ('netlink', 'packet'):
+            result['resolution'] = 'kernel_control_endpoint' if socket['protocol'] == 'netlink' else 'packet_interface_binding'
+            result['endpoint'] = socket.get(socket['protocol'], {})
             return result
         if socket.get('protocol') not in ('tcp', 'udp'):
             result['resolution'] = 'unsupported_family_or_protocol'

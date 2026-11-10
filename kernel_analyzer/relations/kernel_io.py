@@ -18,7 +18,7 @@ from typing import Any
 # ---- Kernel constants ----
 
 SCHEMA = 2
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 KERNEL_IMAGE_BASE = 0xFFFFFFFF80000000
 U32 = struct.Struct('<I')
 I32 = struct.Struct('<i')
@@ -208,7 +208,7 @@ class Layout:
         'cgroup': ('kn',), 'kernfs_node': ('name', 'parent'),
     }
     OPTIONAL = {
-        'task_struct': ('start_boottime',),
+        'task_struct': ('start_boottime', 'real_start_time'),
         'css_set': ('dfl_cgrp', 'cgrp_links'),
         'cgrp_cset_link': ('cgrp_link', 'cgrp', 'cset'),
     }
@@ -488,7 +488,7 @@ def bootstrap(memory: SparseLime, layout: Layout, cache: Cache,
 # ---- Resource symbol layout ----
 
 
-LAYOUT_VERSION = 6
+LAYOUT_VERSION = 8
 FIELDS = {
     'task_struct': 'files signal thread_node nsproxy',
     'signal_struct': 'thread_head',
@@ -509,6 +509,8 @@ FIELDS = {
     'mptcp_sock': 'first conn_list',
     'mptcp_subflow_context': 'node tcp_sock conn',
     'unix_sock': 'sk peer addr',
+    'netlink_sock': 'sk portid dst_portid dst_group subscriptions ngroups groups',
+    'packet_sock': 'sk ifindex num tp_version tp_hdrlen tp_reserve cached_dev flags tp_tx_has_off vnet_hdr_sz has_vnet_hdr rx_ring.pg_vec rx_ring.pg_vec_len rx_ring.pg_vec_pages rx_ring.frame_size rx_ring.frames_per_block rx_ring.frame_max tx_ring.pg_vec tx_ring.pg_vec_len tx_ring.pg_vec_pages tx_ring.frame_size tx_ring.frames_per_block tx_ring.frame_max',
     'unix_address': 'len name',
     'sockaddr_un': 'sun_path',
     'pid': 'level numbers',
@@ -626,13 +628,15 @@ class RelationLayout:
                         current = desc.get('name')
                     fields[typ + '.' + name] = {'offset': offset, 'size': size(desc),
                                                 'kind': desc['kind']}
+                    if desc['kind'] == 'array':
+                        fields[typ + '.' + name]['element_type'] = desc['subtype'].get('name')
                     if desc['kind'] == 'bitfield':
                         fields[typ + '.' + name].update(
                             bit_position=desc['bit_position'], bit_length=desc['bit_length'])
                 except KeyError:
                     # Optional capabilities report unsupported at use, never guessed offsets.
                     continue
-        result = cls({'fields': fields,
+        result = cls({'fields': fields, 'enums': raw.get('enums', {}),
                       'symbols': {s: raw['symbols'][s]['address'] for s in symbol_names if s in raw['symbols']},
                       'sizes': {t: types[t]['size'] for t in field_names if t in types}})
         return result
@@ -771,7 +775,7 @@ class FieldAccess:
 # ---- Bounded content recovery shared by files, sockets and current IO ----
 
 def content_layout(path, cache, fields, symbols, kind):
-    key = {'source': file_identity(path), 'content_layout': 5,
+    key = {'source': file_identity(path), 'content_layout': 6,
            'fields': fields, 'symbols': list(symbols)}
     data = cache.get(kind, key, max_bytes=1024 * 1024)
     if data:

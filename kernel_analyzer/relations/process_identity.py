@@ -346,10 +346,13 @@ class ProcessAnalyzer:
             for name in ('container_id', 'pod_uid', 'cgroup'):
                 detail['field_status'][name] = 'read_error'
             detail['errors'].append(f'cgroup: {exc}')
-        if self.layout.has('task_struct', 'start_boottime'):
+        boot_field=next((name for name in ('start_boottime','real_start_time')
+                         if self.layout.has('task_struct',name)),None)
+        if boot_field:
             try:
                 detail['start_boottime_ns'] = self.kernel.u64(
-                    task + self.layout.off('task_struct', 'start_boottime'))
+                    task + self.layout.off('task_struct', boot_field))
+                detail['start_boottime_field'] = boot_field
             except AnalysisError as exc:
                 detail['errors'].append(f'start_boottime: {exc}')
         return {'record': record, 'evidence': detail}

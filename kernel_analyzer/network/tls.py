@@ -67,6 +67,26 @@ class TLSInspector:
         value = int.from_bytes(raw, 'little')
         return (value >> bit['bit_position']) & ((1 << bit['bit_length']) - 1) if bit else value
 
+    def byte_storage(self, kind, address, member, size, exact=False):
+        """Older vendor kernels allocate cipher IV/sequence arrays separately."""
+        _, spec = self.p.address(kind, address, member)
+        if spec['kind'] == 'array':
+            raw = self.read(kind, address, member, array=True)
+            require(len(raw) == size if exact else len(raw) >= size,
+                    'Invalid active TLS byte storage length')
+            return raw[:size]
+        require(spec['kind'] == 'pointer' and spec['subtype']['kind'] == 'base'
+                and self.p.bases[spec['subtype']['name']]['size'] == 1,
+                'Expected bounded TLS byte pointer or array')
+        pointer = self.read(kind, address, member)
+        require(pointer >= 0xffff800000000000 and 0 < size <= 16,
+                'Invalid TLS byte storage pointer/length')
+        raw = self.b.layer.read(pointer, size, pad=False)
+        require(len(raw) == size, 'Short TLS byte storage read')
+        self.proof.append({'field': kind+'.'+member+' pointed bytes',
+                           **self.b.evidence_at(pointer, size)})
+        return raw
+
     def inspect(self, socket):
         row = {'socket': socket.get('sock_address'), 'status': 'unreadable', 'directions': [], 'errors': []}
         keys = []
@@ -124,8 +144,8 @@ class TLSInspector:
                         # sequence counter and independently cross-check its
                         # unchanged base nonce against the installed key epoch.
                         active = self.p.address('tls_context', ctx, 'tx')[0]
-                        active_iv = self.read('cipher_context', active, 'iv', array=True)
-                        active_seq = self.read('cipher_context', active, 'rec_seq', array=True)
+                        active_iv = self.byte_storage('cipher_context', active, 'iv', 12)
+                        active_seq = self.byte_storage('cipher_context', active, 'rec_seq', 8, exact=True)
                         require(len(active_iv) >= 12 and active_iv[:12] == salt + iv,
                                 'TLS 1.3 active nonce differs from installed key epoch')
                         require(len(active_seq) == 8, 'Invalid active TLS sequence layout')

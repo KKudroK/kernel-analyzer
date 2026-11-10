@@ -791,7 +791,7 @@ class KernelData:
         out.update(pick(row, ('family', 'socket_type', 'netns_address', 'net_namespace_inum',
             'local', 'remote', 'name_bytes_hex', 'bound_device_index', 'selected_source_address',
             'raw_ipv6_addresses', 'ipv6_only', 'receive_queue_packets', 'write_queue_packets',
-            'peer_sk_address', 'peer_pid', 'peer_cred')))
+            'peer_sk_address', 'peer_pid', 'peer_cred', 'family_name', 'netlink', 'packet')))
         if 'state_number' in row:
             out['state'] = row['state_number']
         if 'socket_protocol_number' in row:

@@ -18,7 +18,7 @@ BASE = Path(__file__).resolve().parent
 LIMITATIONS = [
     'Saved dump analysis only; no live capture and no captured code execution.',
     'Initial PID namespace process leaders and their thread FD tables; no orphan or unlisted socket objects.',
-    'FD-owned IPv4/IPv6 TCP/UDP and AF_UNIX queues; no netlink, conntrack, eBPF maps, backlog or NIC queues in this command.',
+    'FD-owned IPv4/IPv6 TCP/UDP, AF_UNIX, AF_NETLINK and AF_PACKET queues plus bounded TPACKET RX rings; no eBPF maps, backlog or NIC queues in this command.',
     'Socket endpoints are not per-datagram peers; unconnected UDP may have an unset remote endpoint.',
     'Raw skb bytes can contain protocol headers or ciphertext; text-like bytes do not prove an application protocol.',
     'TCP output preserves verified sequence ranges relative to copied_seq; gaps stay separate. It is not a full connection transcript.',
@@ -210,6 +210,8 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
                                           for r in records),
                    'unix_socket_count': sum(r.get('family') == 1 and r.get('protocol_name') == 'UNIX'
                                             for r in records),
+                   'netlink_socket_count': sum(r.get('family') == 16 for r in records),
+                   'packet_socket_count': sum(r.get('family') == 17 for r in records),
                    'unverified_forward_skb_count': len(probe.unverified_references),
                    'unique_skb_count': len(probe.buffers),
                    'skb_status_counts': dict(Counter(r['status'] for r in probe.buffers.values())),
@@ -227,6 +229,8 @@ def analyze_network(args, postprocess=None, console_summary=True, progress_strea
                   'discovery_errors': discovery_errors, 'processes': processes, 'sockets': records,
                   'buffers': list(probe.buffers.values()), 'vmemmap_evidence': probe.vmemmap_evidence,
                   'limits': LIMITATIONS}
+        from .compatibility import inspect_layout
+        report['decoder']['network_layout']=inspect_layout(isf)
         save_json(args.output / 'report.json', report)
         save_json(args.output / 'summary.json', summary)
         lines = [json.dumps(summary, ensure_ascii=False), '',

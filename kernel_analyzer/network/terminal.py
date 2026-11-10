@@ -199,6 +199,8 @@ def render_report(report, args, report_path, *, color=False):
         ('IP', [row for row in report['sockets'] if row.get('family') in (2, 10)
                 and row.get('protocol_name')]),
         ('UNIX', [row for row in report['sockets'] if row.get('protocol_name') == 'UNIX']),
+        ('NETLINK', [row for row in report['sockets'] if row.get('family') == 16]),
+        ('PACKET', [row for row in report['sockets'] if row.get('family') == 17]),
     ):
         rows.sort(key=_socket_priority)
         shown = rows[:socket_limit] if socket_limit else rows
@@ -255,6 +257,23 @@ def render_report(report, args, report_path, *, color=False):
                     if frame.get('text_preview'):
                         w.field('DATA', f'stream {frame.get("stream_id")}: '
                                 + safe_text(frame['text_preview'][:256]))
+                for stream in application.get('streams', [])[:4]:
+                    grpc = stream.get('grpc', {})
+                    if grpc:
+                        w.field('gRPC / CRI', safe_text(grpc.get('path') or '응답 메서드 미확정')
+                                + f'  /  {len(grpc.get("messages", []))}개 메시지'
+                                + '  /  ' + safe_text(grpc.get('status')))
+                    for error in stream.get('errors', [])[:2]:
+                        w.field('해석 범위', safe_text(error), 'warning')
+            elif application.get('protocol') == 'Netlink':
+                w.field('Netlink', safe_text(application.get('subsystem')) + '  /  ' + safe_text(application.get('status')))
+                for message in application.get('messages', [])[:4]:
+                    w.field('메시지', safe_text(message.get('name') or message.get('type'))
+                            + f'  seq {message.get("sequence")}, port-id {message.get("header_port_id")}')
+            elif application.get('protocol') == 'AF_PACKET':
+                w.field('AF_PACKET', safe_text(application.get('source_ip') or application.get('source_mac') or '?')
+                        + ' -> ' + safe_text(application.get('destination_ip') or application.get('destination_mac') or '?')
+                        + '  /  ' + safe_text(application.get('status')))
         w.field('원본', safe_text(item.get('file') or '?'))
         if args.evidence:
             w.field('SHA256', safe_text(item.get('sha256') or '?'))

@@ -57,7 +57,9 @@ class ResultModel:
                         'address':f.get('file_address'),'inode':f.get('inode'),'owners':owners,
                         'local':endpoint(f.get('local')),'remote':endpoint(f.get('remote')),
                         'state':TCP.get(f.get('state'),str(f.get('state','—'))) if f.get('protocol')==6 else str(f.get('state','—')),
-                        'protocol':{6:'TCP',17:'UDP'}.get(f.get('protocol'), 'UNIX' if f.get('family')==1 else 'IP '+str(f.get('protocol','—'))),
+                        'protocol':({16:'NETLINK',17:'PACKET'}.get(f.get('family')) or
+                            {6:'TCP',17:'UDP'}.get(f.get('protocol'), 'UNIX' if f.get('family')==1 else 'IP '+str(f.get('protocol','—')))),
+                        'netlink':f.get('netlink'),'packet':f.get('packet'),
                         'size':f.get('size'),'unlinked':f.get('unlinked'),
                         'receive':(f.get('data') or {}).get('receive_unread_bytes'),
                         'send':(f.get('data') or {}).get('send_not_sent_bytes'),

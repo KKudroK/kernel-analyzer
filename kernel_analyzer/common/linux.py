@@ -208,10 +208,17 @@ class ISFTypes:
         if member in fields:
             field = fields[member]
             result = field['offset'], field['type']
+        elif '.' in member:
+            first,rest=member.split('.',1)
+            offset,spec=self.field(name,first,trail)
+            if spec['kind'] not in ('struct','union'):
+                raise KeyError('Dotted ISF access cannot cross a pointer: '+name+'.'+member)
+            inner,desc=self.field(spec['name'],rest,trail+(name,))
+            result=offset+inner,desc
         else:
             matches = []
-            for field in fields.values():
-                if field.get('anonymous') and field['type']['kind'] in ('struct', 'union'):
+            for field_name, field in fields.items():
+                if (field.get('anonymous') or field_name.startswith('unnamed_field_')) and field['type']['kind'] in ('struct', 'union'):
                     try:
                         offset, spec = self.field(field['type']['name'], member, trail + (name,))
                         matches.append((field['offset'] + offset, spec))

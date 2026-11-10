@@ -259,8 +259,8 @@ HTTP2_TYPES = ('DATA', 'HEADERS', 'PRIORITY', 'RST_STREAM', 'SETTINGS',
                'PUSH_PROMISE', 'PING', 'GOAWAY', 'WINDOW_UPDATE', 'CONTINUATION')
 
 
-def http2_frames(data, maximum=64):
-    """Decode bounded HTTP/2 frame headers, without claiming HPACK or gRPC bodies."""
+def http2_frames(data, maximum=64, *, response_methods=None):
+    """Decode bounded frames and HPACK/gRPC inside this contiguous byte range."""
     preface = data.startswith(HTTP2_PREFACE)
     at = len(HTTP2_PREFACE) if preface else 0
     frames = []
@@ -271,7 +271,7 @@ def http2_frames(data, maximum=64):
         if kind >= len(HTTP2_TYPES) or stream & 0x80000000 or length > 1024 * 1024:
             break
         stream &= 0x7fffffff
-        if not frames and not preface and (kind != 4 or stream != 0):
+        if not frames and not preface and not ((kind == 4 and stream == 0) or (kind == 1 and stream != 0)):
             return None
         if ((kind in (4, 6, 7) and stream != 0) or
             (kind in (0, 1, 2, 3, 5, 9) and stream == 0) or
@@ -291,10 +291,12 @@ def http2_frames(data, maximum=64):
         at += 9 + length
     if not preface and not frames:
         return None
+    from .grpc import decode_streams
+    streams = decode_streams(data, frames, response_methods=response_methods)
     return {'protocol': 'HTTP/2', 'status': 'frame_headers_partial' if at != len(data)
             else 'captured_frames_complete', 'preface_present': preface,
-            'frames': frames, 'parsed_bytes': at,
-            'limits': 'HPACK headers and gRPC messages are not decoded'}
+            'frames': frames, 'parsed_bytes': at, 'streams': streams,
+            'limits': 'One contiguous direction only; missing HPACK history or RPC path is not inferred.'}
 
 
 def application_observations(data, transport=None, *, udp_payload_only=False):

@@ -9,12 +9,41 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from kernel_analyzer.common.capture import EvidenceError
-from kernel_analyzer.network.tls import (AESGCM, InvalidTag, TrafficKey, TLSRecovery,
+from kernel_analyzer.network.tls import (AESGCM, InvalidTag, TrafficKey, TLSRecovery, TLSInspector,
                                          decrypt_record, record_candidates, tls13_content)
 
 H = bytes.fromhex
+
+class ActiveCipherStorage(unittest.TestCase):
+    def inspector(self, spec, values):
+        def read(address, size, pad=False):
+            result=values[address]
+            if len(result)!=size:raise EvidenceError('missing pointed bytes')
+            return result
+        backend=SimpleNamespace(layer=SimpleNamespace(read=read),
+            evidence_at=lambda address,size:{'kernel_address':hex(address),'bytes':size})
+        probe=SimpleNamespace(b=backend,bases={'u8':{'size':1}},address=lambda *args:(0x100,spec))
+        return TLSInspector(probe)
+
+    def test_vendor_pointer_requires_captured_target_and_preserves_pointer_proof(self):
+        pointer=0xffff888000001000
+        spec={'kind':'pointer','subtype':{'kind':'base','name':'u8'}}
+        inspect=self.inspector(spec,{0x100:pointer.to_bytes(8,'little'),pointer:b'123456789012'})
+        self.assertEqual(inspect.byte_storage('cipher_context',0,'iv',12),b'123456789012')
+        self.assertEqual([p['bytes'] for p in inspect.proof],[8,12])
+        with self.assertRaises(EvidenceError):
+            self.inspector(spec,{0x100:(0).to_bytes(8,'little')}).byte_storage('cipher_context',0,'iv',12)
+        with self.assertRaises(KeyError):
+            self.inspector(spec,{0x100:pointer.to_bytes(8,'little')}).byte_storage('cipher_context',0,'iv',12)
+
+    def test_inline_sequence_has_exact_width(self):
+        spec={'kind':'array','count':16,'subtype':{'kind':'base','name':'u8'}}
+        inspect=self.inspector(spec,{0x100:b'x'*16})
+        self.assertEqual(inspect.byte_storage('cipher_context',0,'iv',12),b'x'*12)
+        with self.assertRaises(EvidenceError):inspect.byte_storage('cipher_context',0,'rec_seq',8,exact=True)
 KEY = H('feffe9928665731c6d6a8f9467308308')
 NONCE = H('cafebabefacedbaddecaf888')
 PLAIN = H('d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72'

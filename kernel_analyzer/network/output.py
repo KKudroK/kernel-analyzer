@@ -31,6 +31,78 @@ def make_item(identifier, kind, title, data, file, sources, **extra):
             'sources': sources, **extra}
 
 
+def correlate_cri_responses(items, sockets, output):
+    """Require same socket/opposite queue, or reciprocal UNIX peer pointers.
+
+    The result describes a captured response, not success of the requested action.
+    Conflicting paths are left unresolved. PID, port numbers and names are unused.
+    """
+    from .application import http2_frames
+    by_address = {s.get('sock_address'): s for s in sockets}
+
+    def identity(item):
+        sk = item.get('socket')
+        roles = set()
+        for source in item.get('sources', []):
+            kind, queue = source.get('kind'), source.get('queue')
+            if kind in ('tcp_receive_suffix', 'unix_receive_range') or queue == 'sk_receive_queue':
+                roles.add('rx')
+            elif kind == 'tcp_send_range' or queue in ('sk_write_queue', 'tcp_rtx_queue'):
+                roles.add('tx')
+        if len(roles) != 1 or not sk:
+            return None
+        role = next(iter(roles))
+        socket = by_address.get(sk, {})
+        peer = socket.get('peer_sock_address')
+        if socket.get('family') == 1 and peer and by_address.get(peer, {}).get('peer_sock_address') == sk:
+            pair = tuple(sorted((sk, peer)))
+            direction = sk if role == 'tx' else peer
+            return pair, direction
+        return (sk,), role
+
+    requests = defaultdict(list)
+    for item in items:
+        ident = identity(item)
+        if not ident:
+            continue
+        for application in item.get('applications', []):
+            for stream in application.get('streams', []):
+                grpc = stream.get('grpc', {})
+                if grpc.get('cri_method') and (grpc.get('cri_message_type') or '').endswith('Request'):
+                    key = (ident[0], stream['stream_id'])
+                    entries = requests[key]
+                    if entries is not None:
+                        if len(entries) >= 128:
+                            requests[key] = None
+                        else:
+                            entries.append((ident[1], grpc['cri_method'], item['id']))
+    for item in items:
+        ident = identity(item)
+        if not ident:
+            continue
+        for index, application in enumerate(item.get('applications', [])):
+            if application.get('protocol') != 'HTTP/2':
+                continue
+            methods, links = {}, {}
+            for stream in application.get('streams', []):
+                candidates = [r for r in (requests[(ident[0],stream['stream_id'])] or []) if r[0] != ident[1]]
+                unique = {r[1] for r in candidates}
+                if len(unique) == 1:
+                    methods[stream['stream_id']] = next(iter(unique))
+                    links[stream['stream_id']] = sorted({r[2] for r in candidates})
+            if methods:
+                raw = (output/item['file']).read_bytes()
+                if digest(raw) != item['sha256']:
+                    raise EvidenceError('Recovered HTTP/2 source hash changed')
+                decoded = http2_frames(raw, response_methods=methods)
+                if decoded:
+                    for stream in decoded['streams']:
+                        if (stream.get('grpc', {}).get('cri_message_type') or '').endswith('Response'):
+                            stream['grpc']['request_evidence_ids'] = links.get(stream['stream_id'], [])
+                            stream['grpc']['correlation'] = 'same_socket_opposite_direction_or_reciprocal_unix_peer'
+                    item['applications'][index] = decoded
+
+
 def build_evidence(probe, report, args):
     print('Inspecting kTLS contexts and retained TLS records...', file=sys.stderr, flush=True)
     output, case = args.output, probe.b.case
@@ -45,6 +117,9 @@ def build_evidence(probe, report, args):
     recovery = TLSRecovery(case, output, keys, args.max_tls_candidates,
                            args.max_crypto_attempts, args.max_tls_records)
     items, references = [], defaultdict(list)
+    from .netlink_registry import inspect_generic_registry, add_control_observations, multipart_groups
+    generic_registry = (inspect_generic_registry(probe) if any(s.get('family')==16 and s.get('protocol')==16 for s in report['sockets'])
+                        else {'status':'not_needed','families':{},'errors':[]})
     for socket in report['sockets']:
         for queue in socket['queues']:
             for skb in queue['buffers']:
@@ -66,6 +141,50 @@ def build_evidence(probe, report, args):
                                        data, file, [source], socket=socket['sock_address'],
                                        transport='TCP',
                                        interpretation='수신 큐에서 재구성한 연속 구간입니다. 전체 통신 기록은 아닙니다.'))
+        send = socket.get('send_stream', {})
+        if send.get('status') == 'complete' and send.get('payload'):
+            file = send['payload']['file']
+            data = (output/file).read_bytes()
+            if application_observations(data, 'TCP'):
+                items.append(make_item('plain-'+str(len(items)+1), 'plaintext', 'TCP 송신 큐의 연속 구간',
+                    data, file, [{'kind':'tcp_send_range','socket':socket['sock_address'],
+                    'snd_una':send['snd_una'],'sequence_records':send['sequence_records']}],
+                    socket=socket['sock_address'],transport='TCP',
+                    interpretation='송신 큐와 재전송 큐에서 검증한 바이트입니다. 상대 수신을 증명하지 않습니다.'))
+        if socket.get('family') == 1 and socket.get('socket_type') == 1:
+            queue = next((q for q in socket['queues'] if q['name'] == 'sk_receive_queue'), {})
+            views = {v['skb']: v for v in socket.get('payload_views', []) if v['queue'] == 'sk_receive_queue'}
+            pieces, sources, collected = [], [], 0
+            # Queue order is usable only after full link validation. Missing
+            # bytes terminate this run; never concatenate the remaining tail.
+            if queue.get('status') == 'traversed':
+                for key in queue['buffers']:
+                    view = views.get(key, {})
+                    if view.get('status') != 'complete':
+                        break
+                    parts = sorted(view.get('ranges', []), key=lambda p:p['payload_offset'])
+                    expected = 0
+                    for part in parts:
+                        if part['payload_offset'] != expected:
+                            break
+                        if collected + part['bytes'] > 1024*1024:
+                            break
+                        raw = (output / part['file']).read_bytes()
+                        sources.append({'kind':'unix_receive_range', 'socket':socket['sock_address'],
+                            'skb':key, 'file':part['file'], 'stream_offset':collected,
+                            'skb_offset':part['skb_offset'], 'bytes':len(raw)})
+                        pieces.append(raw)
+                        collected += len(raw)
+                        expected += len(raw)
+                    if expected != view.get('payload_length') or collected >= 1024*1024:
+                        break
+                data = b''.join(pieces)
+                if data and len(data) <= 1024*1024 and application_observations(data, 'UNIX'):
+                    relative = 'streams/unix-' + socket['sock_address'][2:] + '.bin'
+                    (output / relative).write_bytes(data)
+                    items.append(make_item('plain-'+str(len(items)+1), 'plaintext', 'UNIX 수신 큐의 연속 구간',
+                        data, relative, sources, socket=socket['sock_address'], transport='UNIX',
+                        interpretation='검증한 수신 큐 순서의 연속 바이트입니다. 전체 연결 기록은 아닙니다.'))
     interpreted = set()
     for socket in report['sockets']:
         for view in socket.get('payload_views', []):
@@ -82,6 +201,24 @@ def build_evidence(probe, report, args):
                           'protocol_name': transport,
                           'skipped_prefix_bytes': view['skipped_prefix_bytes'],
                           'payload_length': view['payload_length'], 'window_status': view['status']}
+                if socket.get('family') in (16, 17):
+                    from .kernel_protocols import netlink_messages, packet_observation
+                    if part['payload_offset'] == 0:
+                        decoded = (netlink_messages(data, socket['protocol'], generic_registry['families']) if socket['family'] == 16 else
+                                   packet_observation(data, socket.get('socket_type'), view.get('ethertype'), view.get('hardware_type')))
+                        if socket['family'] == 16:
+                            decoded['sender'] = {k:view[k] for k in ('netlink_sender_port_id',
+                                'netlink_destination_group','sender_evidence','sender_status','sender_error') if k in view}
+                    else:
+                        decoded = {'protocol': socket['family_name'], 'status': 'fragment_without_message_start'}
+                    item = make_item('plain-'+str(len(items)+1), 'plaintext',
+                        'Netlink 메시지' if socket['family'] == 16 else '패킷 소켓 잔존 바이트',
+                        data, part['file'], [source], socket=socket['sock_address'],
+                        interpretation='관측한 큐 바이트입니다. 요청 실행 또는 패킷 전달 성공을 뜻하지 않습니다.')
+                    item['applications'] = [decoded]
+                    item['http'] = []
+                    items.append(item)
+                    continue
                 recovery.source(data, source)
                 applications = application_observations(data, framing_transport, udp_payload_only=True)
                 if data and (decode_text(data[:8192])['status'] == 'decoded' or applications):
@@ -90,6 +227,28 @@ def build_evidence(probe, report, args):
                         data, part['file'], [source], socket=socket['sock_address'], transport=framing_transport,
                         udp_payload_only=True,
                         interpretation='프로토콜별 헤더와 이미 읽은 앞부분을 구분한 구간입니다. 빠진 구간과 다른 메시지는 연결하지 않습니다.'))
+        for ring in socket.get('packet_rings', []):
+            for block in ring['blocks']:
+                for packet in block['packets']:
+                    data = (output / packet['file']).read_bytes()
+                    direction = 'tx' if ring['name']=='tx_ring' else 'rx'
+                    item = make_item('plain-'+str(len(items)+1), 'plaintext', '패킷 '+direction.upper()+' 링의 잔존 바이트',
+                        data, packet['file'], [{'kind':'packet_'+direction+'_ring', 'socket':socket['sock_address'],
+                        'tx_state':packet.get('tx_state'),'delivery_proven':False,
+                        'block_address':block.get('address'), 'block_index':block['index'],
+                        'frame_offset':packet['frame_offset'], 'payload_offset':packet['offset'],
+                        'evidence':packet['evidence']}], socket=socket['sock_address'])
+                    item['applications'], item['http'] = [packet['observation']], []
+                    items.append(item)
+                for slot in block.get('slots',[]):
+                    if not slot.get('raw_slot'):continue
+                    saved=slot['raw_slot'];data=(output/saved['file']).read_bytes()
+                    item=make_item('plain-'+str(len(items)+1),'plaintext','TX 링 경계 미확정 슬롯',data,saved['file'],
+                        [{'kind':'packet_tx_slot_unresolved','socket':socket['sock_address'],
+                          'frame_offset':slot['frame_offset'],'evidence':saved['evidence']}],socket=socket['sock_address'])
+                    item['applications']=[{'protocol':'AF_PACKET','status':'unresolved_slot','error':slot.get('error'),
+                                           'tx_state':slot.get('tx_state'),'delivery_proven':False}];item['http']=[]
+                    items.append(item)
     for skb, data in probe.payloads.items():
         unverified = probe.unverified_references.get(skb, [])
         source = {'kind': 'skb_payload', 'skb': skb, 'references': references[skb],
@@ -149,6 +308,20 @@ def build_evidence(probe, report, args):
                       'sources': candidate['sources'], 'http': [], 'reason': candidate['reason'],
                       'packet': candidate.get('packet'),
                       'interpretation': '소켓 버퍼 또는 체크섬이 유효한 TCP 패킷과 연결된 TLS 형식 후보입니다. 복호화 성공을 의미하지 않습니다.'})
+    add_control_observations(generic_registry['families'],items)
+    # Re-decode with all observed family identities. Never infer family names
+    # from the runtime-assigned numeric ID or from a process name.
+    from .kernel_protocols import netlink_messages
+    for item in items:
+        for i,app in enumerate(item.get('applications',[])):
+            if app.get('netlink_protocol')==16:
+                raw=(output/item['file']).read_bytes()
+                require(digest(raw)==item['sha256'],'Netlink source changed before correlation')
+                decoded=netlink_messages(raw,16,generic_registry['families'])
+                decoded['sender']=app.get('sender',{})
+                item['applications'][i]=decoded
+    netlink_transactions=multipart_groups(items)
+    correlate_cri_responses(items, report['sockets'], output)
     items.sort(key=lambda item: ({'decrypted': 0, 'plaintext': 1, 'ciphertext': 2}[item['kind']],
                                   not bool(item.get('http'))))
     result = {'schema': 1, 'tool': 'network_evidence', 'created_utc': datetime.now(timezone.utc).isoformat(),
@@ -157,6 +330,7 @@ def build_evidence(probe, report, args):
                           'strict_kernel_only': case.manifest.get('strict_kernel_only'), 'atomic': False},
               'network_summary': report['summary'], 'tls': tls, 'ktls_contexts': contexts,
               'sockets': report['sockets'], 'items': items,
+              'generic_netlink_registry':generic_registry,'netlink_multipart':netlink_transactions,
               'options': {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()},
               'script_sha256': source_hashes(),
               'limits': ['한 번의 비원자적 메모리 수집 결과이며 전체 통신 이력이 아닙니다.',
@@ -164,15 +338,22 @@ def build_evidence(probe, report, args):
                          '평문 후보와 인증 복호화 성공을 구분합니다. 문자열만으로 실제 송수신을 확정하지 않습니다.',
                          '호스트 PID와 FD 기준입니다. Pod 이름이나 컨테이너 소속은 자동 확정하지 않습니다.',
                          '원시 메모리에서 찾은 암호문은 현재 커널 버퍼 소유 관계가 확인된 것으로 표시하지 않습니다.',
-                         'DNS 질문과 HTTP/2 프레임 헤더만 추가 해석합니다. DNS 응답 레코드, HPACK, gRPC 메시지, HTTP/3은 미지원입니다.',
+                         'HTTP/2와 HPACK은 연속 구간 안에서 해석합니다. 누락된 동적 테이블, RPC 경로, 암호화 평문은 추정하지 않습니다. HTTP/3은 미지원입니다.',
+                         'CRI는 고정한 runtime.v1 스키마를 사용합니다. Netlink 요청, 응답과 패킷 잔존 바이트는 실행이나 전달 성공과 구분합니다.',
                          'HTTP/1의 명시적 길이만 해석합니다. chunked와 압축 해제는 미지원입니다.',
                          'HTTP 본문 길이 충족은 요청과 응답 전체 거래의 복원을 뜻하지 않습니다. HEAD와 CONNECT 문맥은 확인하지 않습니다.',
-                         '암호화 키는 화면이나 파일에 내보내지 않습니다. 주소와 해시로 출처를 기록합니다.']}
+                         'TLS 복호화용으로 추출한 키는 별도 출력하지 않습니다. 복구한 원문과 Netlink 설정 메시지 자체에는 키나 자격 증명이 포함될 수 있습니다.']}
     tls_incomplete = bool(tls.get('issues') or any(
         value for key, value in tls.get('statistics', {}).items() if key.endswith('_limit_reached'))
         or any(context.get('errors') or any(d.get('status') == 'unreadable'
                for d in context.get('directions', [])) for context in contexts))
     result['status'] = 'partial' if tls_incomplete or report['summary']['status'] == 'partial' else 'complete_within_scope'
+    result['application_status'] = 'partial' if any(
+        app.get('status') in ('partial','frame_headers_partial','fragment_without_message_start') or
+        any(stream.get('status') == 'partial' for stream in app.get('streams', []))
+        for item in items for app in item.get('applications', [])) else 'complete_within_supported_scope'
+    if result['application_status'] == 'partial':
+        result['status'] = 'partial'
     save_json(output / 'evidence.json', result)
     print_plain_report(result, args, (output / 'evidence.json').resolve(), save_plain=output / 'output.txt')
     return result
@@ -195,6 +376,13 @@ def safe_text(value, multiline=False):
 
 
 def endpoint(row, side):
+    if row.get('family') == 16:
+        meta = row.get('netlink', {})
+        return ('port-id ' + str(meta.get('portid', '?')) if side == 'local' else
+                f'{meta.get("destination_kind", "unknown")} {meta.get("dst_portid", "?")} group {meta.get("dst_group", "?")}')
+    if row.get('family') == 17:
+        meta = row.get('packet', {})
+        return f'ifindex {meta.get("ifindex", "?")}' if side == 'local' else f'EtherType {meta.get("ethertype", "?")}'
     if row.get('protocol_name') == 'UNIX':
         if side == 'local':
             return row.get('unix_name') or row.get('unix_address') or 'unnamed UNIX socket'

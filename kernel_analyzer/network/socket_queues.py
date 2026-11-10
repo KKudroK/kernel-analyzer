@@ -15,6 +15,7 @@ class Inspector:
         self.b = backend
         self.types = isf['user_types']
         self.bases = isf['base_types']
+        self.enums = isf.get('enums', {})
         self.output = output
         self.layouts = {}
         self.buffers = {}
@@ -46,6 +47,8 @@ class Inspector:
             size = 8
         elif base['kind'] == 'base':
             size = self.bases[base['name']]['size']
+        elif base['kind'] == 'enum':
+            size = self.enums[base['name']]['size']
         else:
             raise ValueError(f'Non-scalar {kind}.{member}: {spec}')
         if not 1 <= size <= 8:
@@ -309,18 +312,15 @@ class FragmentInspector(Inspector):
                 for index in range(number):
                     self.initialize_pages()
                     frag = frags_at + index * frag_size
-                    names = self.types[frag_type]['fields']
-                    if 'netmem' in names:
-                        page = self.field(frag_type, frag, 'netmem')
-                        require(page & 1 == 0, 'NET_IOV fragment is unsupported')
-                        length = self.field(frag_type, frag, 'len')
-                        offset = self.field(frag_type, frag, 'offset')
-                    elif 'bv_page' in names:
-                        page = self.field(frag_type, frag, 'bv_page')
-                        length = self.field(frag_type, frag, 'bv_len')
-                        offset = self.field(frag_type, frag, 'bv_offset')
-                    else:
-                        raise ValueError(f'Unsupported fragment layout: {frag_type}')
+                    from .compatibility import fragment_fields
+                    def has(member):
+                        try:self.find(frag_type,member);return True
+                        except KeyError:return False
+                    page_field,offset_field,length_field=fragment_fields(has)
+                    page=self.field(frag_type,frag,page_field)
+                    require(page_field!='netmem' or page&1==0,'NET_IOV fragment is unsupported')
+                    length=self.field(frag_type,frag,length_field)
+                    offset=self.field(frag_type,frag,offset_field)
                     require(page >= self.vmemmap and (page - self.vmemmap) % self.page_struct_size == 0,
                             'Fragment page pointer is outside/alignment-inconsistent with vmemmap')
                     require(0 < length <= self.max_buffer_bytes and offset <= 16 * 1024 * 1024,
@@ -468,12 +468,12 @@ def tcp_ranges(copied, segments):
     return [dict(part, data=bytes(part['data'])) for part in ranges]
 
 
-def receive_stream(probe, sock, queue, output, name):
+def receive_stream(probe, sock, queue, output, name, sequence_field='copied_seq'):
     row = {'status': 'partial', 'errors': [], 'sequence_records': [], 'payload_ranges': []}
     try:
-        copied = probe.field('tcp_sock', sock, 'copied_seq')
-        row['copied_seq'] = copied
-        row['copied_seq_evidence'] = probe.evidence('tcp_sock', sock, 'copied_seq')
+        copied = probe.field('tcp_sock', sock, sequence_field)
+        row[sequence_field] = copied
+        row[sequence_field + '_evidence'] = probe.evidence('tcp_sock', sock, sequence_field)
         segments = []
         complete = queue['status'] in ('empty', 'traversed')
         for key in queue['buffers']:
@@ -505,7 +505,8 @@ def receive_stream(probe, sock, queue, output, name):
             row['payload_ranges'].append({'stream_offset': part['offset'], **payload})
             if index == 0 and part['offset'] == 0:
                 row['payload'] = payload
-        row['payload_scope'] = 'complete_observed_receive_queue' if complete else 'verified_ranges_with_unresolved_gaps_or_tail'
+        row['payload_scope'] = ('complete_observed_receive_queue' if sequence_field == 'copied_seq' else
+                                'complete_observed_transmit_queues') if complete else 'verified_ranges_with_unresolved_gaps_or_tail'
     except Exception as exc:
         row['errors'].append(f'{type(exc).__name__}: {exc}')
     return row
@@ -523,6 +524,27 @@ def queue_payload_view(probe, sock, socket, queue, key):
             kind = probe.field('sock', sock, 'sk_type')
             consumed = probe.field('unix_skb_parms', probe.address('sk_buff', skb, 'cb')[0], 'consumed') if kind == 1 else 0
             start, meta = unix_window(length, kind, consumed)
+        elif socket['family'] in (16, 17):
+            start, meta = 0, {'message_semantics': 'datagram'}
+            if socket['family'] == 16:
+                try:
+                    cb = probe.address('sk_buff', skb, 'cb')[0]
+                    meta['netlink_sender_port_id'] = probe.field('netlink_skb_parms', cb, 'portid')
+                    meta['netlink_destination_group'] = probe.field('netlink_skb_parms', cb, 'dst_group')
+                    meta['sender_evidence'] = probe.evidence('netlink_skb_parms', cb, 'portid')
+                except Exception as exc:
+                    meta['sender_status'] = 'unavailable'
+                    meta['sender_error'] = str(exc)
+            if socket['family'] == 17:
+                try:
+                    dev = probe.field('sk_buff', skb, 'dev')
+                    meta['hardware_type'] = probe.field('net_device', dev, 'type') if dev else None
+                    meta['packet_ifindex'] = probe.field('net_device', dev, 'ifindex') if dev else None
+                    at = probe.address('sk_buff', skb, 'protocol')[0]
+                    meta['ethertype'] = int.from_bytes(probe.b.layer.read(at, 2, pad=False), 'big')
+                    meta['device_evidence'] = probe.evidence('sk_buff', skb, 'dev')
+                except Exception as exc:
+                    meta['link_layout_error'] = str(exc)
         elif socket['protocol'] == 17:
             values = probe.buffers[key]['fields']
             try:
@@ -581,10 +603,50 @@ def inspect_socket(probe, filp, owners, all_queues):
         family = probe.field('sock_common', common, 'skc_family')
         protocol = probe.field('sock', sock, 'sk_protocol')
         row.update(socket_address=hex(socket), sock_address=hex(sock), family=family, protocol=protocol)
-        if family not in (1, 2, 10) or (family != 1 and protocol not in (6, 17)):
+        if family not in (1, 2, 10, 16, 17) or (family in (2, 10) and protocol not in (6, 17)):
             row['status'] = 'outside_scope'
             return row
-        if family == 1:
+        row['socket_type'] = probe.field('sock', sock, 'sk_type')
+        if family in (16, 17):
+            from .kernel_protocols import socket_metadata, NETLINK_PROTOCOLS
+            label = 'netlink' if family == 16 else 'packet'
+            row.update(family_name='AF_NETLINK' if family == 16 else 'AF_PACKET',
+                       protocol_name='NETLINK' if family == 16 else 'PACKET')
+            row[label] = socket_metadata(family,
+                lambda kind, field: probe.field(kind, sock, field),
+                lambda at, count: b.layer.read(at, count, pad=False),
+                lambda kind, field: probe.address(kind, sock, field)[0], getattr(probe,'enums',{}))
+            row['errors'].extend(row[label]['errors'])
+            for field in row[label]['field_addresses']:
+                try:
+                    kind = 'netlink_sock' if family == 16 else 'packet_sock'
+                    row['evidence'][kind+'.'+field] = probe.evidence(kind,sock,field)
+                except Exception as exc:
+                    row['errors'].append(f'Metadata provenance: {exc}')
+            try:
+                net = probe.field('sock_common', common, 'skc_net.net')
+                row['netns_address'] = hex(net) if net else None
+                row['net_namespace_inum'] = probe.field('net', net, 'ns.inum') if net else None
+                row['evidence']['net_namespace'] = probe.evidence('sock_common', common, 'skc_net.net')
+                if family == 17 and row['packet'].get('cached_dev'):
+                    dev = row['packet']['cached_dev']
+                    index = probe.field('net_device', dev, 'ifindex')
+                    devnet = probe.field('net_device', dev, 'nd_net.net')
+                    require(devnet == net and index == row['packet'].get('ifindex'), 'Packet device binding mismatch')
+                    at = probe.address('net_device', dev, 'name')[0]
+                    row['packet']['interface_name'] = b.layer.read(at,16,pad=False).split(b'\0',1)[0].decode('utf-8','backslashreplace')
+                    row['packet']['hardware_type'] = probe.field('net_device',dev,'type')
+                    row['evidence']['packet_interface'] = b.evidence_at(at,16)
+            except Exception as exc:
+                row['errors'].append(f'Network namespace/interface: {exc}')
+            if family == 16:
+                row['netlink']['subsystem'] = NETLINK_PROTOCOLS.get(protocol, str(protocol))
+            else:
+                from .packet_ring import inspect_rings
+                row['packet_rings'] = inspect_rings(probe, sock, row['packet'], row['socket_type'])
+                if any(r['status'] == 'partial' for r in row['packet_rings']):
+                    row['errors'].append('Packet ring analysis incomplete; see packet_rings')
+        elif family == 1:
             row.update(family_name='AF_UNIX', protocol_name='UNIX',
                        state_raw=probe.field('sock_common', common, 'skc_state'))
             for field, label in (('peer', 'peer_sock_address'), ('addr', 'unix_address')):
@@ -628,12 +690,32 @@ def inspect_socket(probe, filp, owners, all_queues):
                 row['evidence'][field] = probe.evidence('sock_common', common, field)
             row['remote_endpoint_unset'] = row['remote_port'] == 0 and int(ipaddress.ip_address(row['remote_ip'])) == 0
         specs = [('sock', 'sk_receive_queue', False)]
-        if family != 1 and protocol == 17:
-            specs.append(('udp_sock', 'reader_queue', False))
+        if family in (2, 10) and protocol == 17:
+            try:
+                probe.find('udp_sock', 'reader_queue')
+                reader_present = True
+            except KeyError:
+                reader_present = 'udp_sock' not in probe.types
+            if reader_present:
+                specs.append(('udp_sock', 'reader_queue', False))
+            else:
+                row['udp_reader_queue_status']='not_in_observed_structure'
         if all_queues:
             specs += [('sock', 'sk_write_queue', False), ('sock', 'sk_error_queue', False)]
-            if family != 1 and protocol == 6:
-                specs += [('sock', 'tcp_rtx_queue', True), ('tcp_sock', 'out_of_order_queue', True)]
+            if family in (2, 10) and protocol == 6:
+                try:
+                    probe.find('sock', 'tcp_rtx_queue')
+                    retransmit_present = True
+                except KeyError:
+                    retransmit_present = 'sock' not in probe.types
+                if retransmit_present:
+                    specs.append(('sock','tcp_rtx_queue',True))
+                else:row['tcp_retransmit_layout']='write_queue_only; no dedicated tcp_rtx_queue field'
+                try:
+                    _,oot=probe.find('tcp_sock','out_of_order_queue')
+                    oot_tree=oot.get('name') in ('rb_root','rb_root_cached')
+                except KeyError:oot_tree=True
+                specs.append(('tcp_sock','out_of_order_queue',oot_tree))
         for kind, field, tree in specs:
             try:
                 address = probe.address(kind, sock, field)[0]
@@ -643,15 +725,22 @@ def inspect_socket(probe, filp, owners, all_queues):
             row['queues'].append(queue)
         row['payload_views'] = [queue_payload_view(probe, sock, row, q['name'], key)
                                 for q in row['queues'] for key in q['buffers']]
-        if family != 1 and protocol == 6 and state != 10:
+        if family in (2, 10) and protocol == 6 and state != 10:
             row['receive_stream'] = receive_stream(probe, sock, row['queues'][0], probe.output,
                                                     'socket-' + format(filp, 'x'))
+            send = [q for q in row['queues'] if q['name'] in ('sk_write_queue','tcp_rtx_queue')]
+            if send:
+                combined = {'status':'traversed' if all(q['status'] in ('empty','traversed') for q in send) else 'partial',
+                            'buffers':list(dict.fromkeys(key for q in send for key in q['buffers']))}
+                row['send_stream'] = receive_stream(probe, sock, combined, probe.output,
+                    'socket-' + format(filp,'x') + '-tx', 'snd_una')
         keys = {key for q in row['queues'] for key in q['buffers']}
         row['unique_buffer_bytes'] = sum(len(probe.payloads[key]) for key in keys if key in probe.payloads)
         row['status'] = 'decoded'
         if (row['errors'] or any(q['status'] == 'partial' for q in row['queues'])
                 or any(key not in probe.payloads or probe.buffers[key]['status'] != 'complete' for key in keys)
                 or row.get('receive_stream', {}).get('status') == 'partial'
+                or row.get('send_stream', {}).get('status') == 'partial'
                 or any(view['status'] == 'partial' for view in row['payload_views'])):
             row['status'] = 'partial'
     except Exception as exc:
