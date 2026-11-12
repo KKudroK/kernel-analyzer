@@ -50,7 +50,9 @@ Thumbs.db
 web/config.local.json
 web/vendor/
 
-# Local component identification tests
-/test_components.py
-/test_component_views.py
-/test_component_capture.py
+# Local tests and fixtures
+test_*.py
+*_test.py
+conftest.py
+tests/
+test_data/
