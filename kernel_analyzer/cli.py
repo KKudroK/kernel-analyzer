@@ -20,7 +20,7 @@ def main(argv=None):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description='프로세스 관계·네트워크 증거·파일 복구·비런타임 프로세스 메모리를 모듈별로 분석합니다.')
-    parser.add_argument('mode', choices=('relations', 'network', 'files', 'peek', 'forensics', 'terminal', 'printk', 'all'))
+    parser.add_argument('mode', choices=('relations', 'network', 'files', 'peek', 'forensics', 'terminal', 'printk', 'components', 'all'))
     parser.add_argument('--case', type=Path, help='KernelDump schema 2 수집 폴더')
     parser.add_argument('-f', '--file', type=Path, help='LiME 파일 (relations/peek/forensics/terminal/printk 모드)')
     parser.add_argument('-s', '--symbols', type=Path, required=True)
@@ -45,11 +45,13 @@ def main(argv=None):
     if min(args.max_mapped_file_bytes,args.max_mapped_bytes) <= 0:
         parser.error('매핑 읽기 한도는 양수여야 합니다.')
     if args.mode not in ('relations','peek','forensics','terminal','printk') and (not args.case or args.file):
-        parser.error('network/files/all에는 --case를 사용합니다.')
+        parser.error('network/files/components/all에는 --case를 사용합니다.')
     if args.mode in ('relations','peek','forensics','terminal','printk') and bool(args.case) == bool(args.file):
         parser.error(f'{args.mode}에는 --case 또는 --file 중 하나를 지정합니다.')
     if args.mode != 'relations' and args.feature != 'all':
         parser.error('--feature는 relations 모드에 사용합니다.')
+    if args.mode == 'components' and (args.pid or args.manifest or args.core_dir):
+        parser.error('components는 노드 전체의 식별 분석입니다. --pid/--manifest/--core-dir를 지정하지 마세요.')
     if args.mode in ('network','files','printk') and args.manifest:
         parser.error('--manifest는 relations/all 모드에 사용합니다.')
     if args.mode in ('files','printk') and args.pid:
@@ -96,6 +98,15 @@ def main(argv=None):
                         if args.no_contents: options += ['--no-contents']
                         code = run(options)
                         report = 'relations.json'
+                    elif mode == 'components':
+                        from .components import analyze_components, INVENTORY_PATH, NETWORK_PATH, REPORT_PATH
+                        source = case.manifest.get('source', {})
+                        result = analyze_components(args.case, symbols, out, expected_capture={
+                            'node': source.get('node'), 'boot_id': source.get('boot_id'),
+                            'sha256': capture['lime_sha256'],
+                        })
+                        code = 0 if result['status'] == 'complete' else 2
+                        report = REPORT_PATH
                     elif mode == 'network':
                         from .network.output import main as run
                         selected_pids = args.pid
@@ -217,6 +228,11 @@ def main(argv=None):
                     'report': report if (out/report).is_file() else None,
                     'log': mode+'.log',
                     'scope': 'global_file_catalog' if mode == 'files' else 'global_printk_ringbuffer' if mode == 'printk' else 'selected_processes' if args.pid or args.manifest or mode == 'relations' else 'reachable_processes'}
+                if mode == 'components':
+                    envelope['modules'][mode]['artifacts'] = {
+                        path: {'sha256': sha256_file(out / path), 'size_bytes': (out / path).stat().st_size}
+                        for path in (INVENTORY_PATH, NETWORK_PATH, REPORT_PATH) if (out / path).is_file()
+                    }
             except Exception as exc:
                 with (out/(mode+'.log')).open('a', encoding='utf-8') as log:
                     traceback.print_exc(file=log)
