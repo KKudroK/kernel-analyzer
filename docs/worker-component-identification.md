@@ -63,6 +63,8 @@ components/components.json    역할 판정, 근거, 누락, 관찰 범위
 
 ## 검증
 
+컴포넌트 테스트 3개 파일(`test_components.py`, `test_component_views.py`, `test_component_capture.py`)은 로컬에만 유지하며 Git 추적에서 제외한다. 아래 수집본 회귀 테스트 명령은 해당 로컬 파일이 있는 환경에서 실행한다.
+
 자동 테스트는 역할별 소유 리스너, 이름 위장, 원격 포트 오인, PID 재사용, 다른 입력의 증거 결합, 누락·실패, 런타임 관계, CLI·저장 조회·무결성을 확인한다.
 
 기존 Linux 6.8.0-142-generic KernelDump에서도 노드 리더 150개와 실행 파일 참조를 복구하고 실제 CLI 및 저장 조회를 실행했다. 이 수집본은 K3s 실험 자료이므로 일반 Kubernetes 워커의 kubelet·kube-proxy 식별을 검증한 것으로 보지 않는다. 이 수집본에서는 `comm=containerd`이지만 실행 파일은 k3s인 PID를 `conflicting`으로, 별도 실행 파일이 있는 shim 3개를 보조 후보로 반환했다.

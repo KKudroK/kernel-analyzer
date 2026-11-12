@@ -49,3 +49,8 @@ Thumbs.db
 # Local web settings and optional decoder installation
 web/config.local.json
 web/vendor/
+
+# Local component identification tests
+/test_components.py
+/test_component_views.py
+/test_component_capture.py
