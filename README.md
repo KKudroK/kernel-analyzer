@@ -115,7 +115,7 @@ python -m kernel_analyzer forensics --case inputs/capture -s inputs/isf.json --p
    - 사용자 공간 메모리(Core)가 없거나 현재 열린 소켓·파일이 없더라도 `task_struct.ioac`의 누적 읽기·쓰기 바이트(`rchar`, `wchar`, `read_bytes`, `write_bytes`)와 시스템 콜 횟수(`syscr`, `syscw`)로 과거 대량 데이터 처리 여부를 확인합니다.
    - `task_struct.cred`(현재 프로세스 권한, 예: `euid=1000`)와 각 열린 파일의 `file.f_cred`(파일을 열 당시의 권한, 예: `euid=0`)를 대조하여 루트 프로세스로부터 상속받아 유지 중인 특권 FD(`privilege_mismatch_fds`)를 자동으로 식별합니다.
 4. **마운트 네임스페이스 하향 VFS Dentry Cache(`dcache`) 탐색 및 삭제·닫힌 파일 복원**
-   - 각 프로세스의 `mnt_namespace.root`에서 시작해 자식 디렉터리 엔트리(`dentry`) 트리를 하향 탐색하여, 현재 어떤 프로세스도 FD로 열고 있지 않은 **닫힌 일반 파일(`closed_regular_files`)**, **삭제된 파일(`unlinked_dentries`, `i_nlink == 0`)**, **조회 실패 흔적(`negative_dentries`, `d_inode == 0`)**을 찾아내고 페이지 캐시(`i_mapping`)에 상주하는 파일 본문 미리보기를 함께 복원합니다.
+   - 각 프로세스의 `mnt_namespace.root`에서 시작해 자식 디렉터리 엔트리(`dentry`) 트리를 하향 탐색하여, 현재 어떤 프로세스도 FD로 열고 있지 않은 **닫힌 일반 파일(`closed_regular_files`)**, **삭제된 파일(`unlinked_dentries`, `i_nlink == 0`)**, <b>조회 실패 흔적(<code>negative_dentries</code>, <code>d_inode == 0</code>)</b>을 찾아내고 페이지 캐시(`i_mapping`)에 상주하는 파일 본문 미리보기를 함께 복원합니다.
 5. **네트워크 네임스페이스 인터페이스 토폴로지·무차별 모드(`IFF_PROMISC`) 및 ARP 캐시(`arp_tbl`)**
    - 컨테이너·파드별 `net` 네임스페이스의 `net_device` 목록, IPv4 주소(`in_ifaddr`), MAC 주소, 누적 패킷·바이트 통계(`stats`), 패킷 스니핑 징후인 무차별 모드(`IFF_PROMISC` 및 `promiscuity > 0`)를 확인합니다.
    - 전역 `arp_tbl` 이웃 해시 테이블을 순회하여 파드·노드 IP와 MAC 주소, 연결된 호스트 `veth`/`cali*` 인터페이스 매핑을 복원합니다.
